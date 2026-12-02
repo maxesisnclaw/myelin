@@ -27,6 +27,8 @@ export interface HudServerOptions {
   repoDisplay: string;
   publicDir?: string;
   heartbeatMs?: number;
+  /** Live facts outside the runtime (game, OBS, push, danmaku, repository), merged into `/status`. */
+  statusExtra?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 
 export interface HudStatus {
@@ -105,7 +107,7 @@ export class HudServer {
       case "/events":
         return this.events();
       case "/status":
-        return json(this.status());
+        return this.statusResponse();
       case "/directive":
         return this.directive(request);
       default:
@@ -127,6 +129,22 @@ export class HudServer {
       tokens: state.tokens,
       activeSkill: state.activeSkill,
     };
+  }
+
+  /** `/status`: the snapshot above, plus whatever the daemon can see directly (game, OBS, push, danmaku, repo). */
+  private async statusResponse(): Promise<Response> {
+    const base = this.status() as unknown as Record<string, unknown>;
+    if (this.options.statusExtra !== undefined) {
+      try {
+        const extra = await this.options.statusExtra();
+        for (const [key, value] of Object.entries(extra)) {
+          if (!(key in base)) base[key] = value;
+        }
+      } catch (error) {
+        base.statusError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    return json(base);
   }
 
   private async directive(request: Request): Promise<Response> {

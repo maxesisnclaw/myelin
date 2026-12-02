@@ -1,3 +1,7 @@
 node_modules/
 test/.tmp/
 *.log
+# machine-local: secrets, ledgers, logs and the daemon scripts that carry absolute paths
+.env
+data/
+logs/

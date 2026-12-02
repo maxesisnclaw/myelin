@@ -1,5 +1,5 @@
-/* /standby: the frame that sits over the game while the runtime restarts. One card, centred, same plate and
-   type as the overlay so a swap never looks like a different product. */
+/* /standby: the frame that sits over the game between two lives. One card, centred, same plate and type as the
+   overlay so a swap never looks like a different product. */
 html {
   font-size: clamp(7px, 0.78125vw, 15px);
 }
@@ -35,10 +35,39 @@ body {
   margin: 0;
 }
 
+.st-gen {
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: var(--accent);
+}
+
 .st-title {
   font-size: 1.6667rem;
   font-weight: 700;
   line-height: 1.35;
+}
+
+.st-count {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  font-size: 1.05rem;
+  color: var(--ink-dim);
+}
+
+.st-count b {
+  font-size: 3rem;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--ink);
+}
+
+.st-death {
+  padding-top: 0.5rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 1.05rem;
+  line-height: 1.35;
+  color: var(--ink);
 }
 
 .st-sub {
@@ -47,18 +76,16 @@ body {
   color: var(--ink-dim);
 }
 
+.st-commit {
+  font-size: 1.05rem;
+  line-height: 1.35;
+  color: var(--accent);
+}
+
 .st-repo {
   margin-top: 0.2rem;
   font-size: 1.05rem;
   color: #c9d8d1;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   overflow-wrap: anywhere;
-}
-
-.st-last {
-  padding-top: 0.5rem;
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
-  font-size: 1.05rem;
-  line-height: 1.35;
-  color: var(--ink-dim);
 }

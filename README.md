@@ -68,7 +68,13 @@ soft context ceiling the oldest messages fold into one summary line.
 | `src/adapters/pz/pz-adapter.ts` | a thin Project Zomboid bridge adapter (observations + atomic primitives + landmarks) |
 | `src/adapters/pz/pz-world-spec.ts` | the PZ primitive manual: raw state, the 15 syscalls, engine facts — no tactics |
 | `src/adapters/pz/pz-landmarks.ts` | pure `objects.lua` parsing, zone clustering and nearby landmarks |
-| `src/main.ts` | CLI entry: `MYELIN_*` env → adapter, mind, brain, loop, HUD |
+| `src/main.ts` | CLI entry: `MYELIN_*` env → adapter, mind, brain, loop, generations, HUD, OBS, Livehime, danmaku |
+| `src/stream/generation-cycle.ts` | `data/generations.json`, the death record, the L2 review, the 30 s standby, the next save |
+| `src/stream/obs-controller.ts` | obs-websocket v5: the scene rule, browser-source URLs, refresh, a real frame |
+| `src/stream/livehime-ipc.ts` | Livehime's pipe (role mutex, frame codec) and the RTMP push that recovers itself |
+| `src/stream/bilibili-danmaku.ts` | WBI signing, the danmaku socket, and the inbox that guards L2 |
+| `src/stream/token-cost.ts` | one JSON line per model call; the last 24 h priced in the display currency |
+| `src/stream/maintainer-ping.ts` | the `pz-agent:ping` doorbell: three early deaths or three unrecovered faults |
 | `scripts/verify-pz-live.ts` | read-only live check: raw snapshot → perception → reflexes, no syscalls |
 
 ## Soft-layer contract
@@ -78,6 +84,21 @@ soft context ceiling the oldest messages fold into one summary line.
 * `skills/*.js` — `export const SKILL_META = { name, description, params }` and `function* run(params, ctx)`
   with `ctx.call(name, params)`, `ctx.emit(text, kind)`, `ctx.done(summary)`, `ctx.raw()`, `ctx.view()`
 * `lib/*.js` — pure helpers, loaded in filename order and exposed as `lib`
+
+## Generations and the stream sidecar
+
+The world outlives every character. `data/generations.json` is the whole of that memory and it starts at
+`{ version: 1, generation: 1, runs: [], lastDeath: null }` — one install's lives never leak into another's.
+A death is frozen into the ledger first (duration, day, kills, cause), then L2 gets the last 60 seconds of
+telemetry and the module list for one review turn — it may commit what it learned into the mind repository
+— then the stream cuts to the standby card for 30 seconds while the character leaves the world; the new save
+`myelin-pz-gen-<n>` is created, the head is emptied and the next life starts.
+
+The sidecar reads the world, never the loop: OBS follows `inGame / playerDead / countdown` and may only show
+the game scene when a live character stands in a loaded world; Livehime hands over the RTMP endpoint and the
+push is re-established if it drops; Bilibili danmaku feeds L2 (a host `!order` is a directive, the audience
+is a suggestion) and the reply L2 writes in `set_focus.danmaku_reply` becomes the card on the stream; the
+AI panel's top bar is the real 24 h spend in the owner's currency.
 
 ## Commands
 

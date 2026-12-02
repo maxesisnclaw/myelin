@@ -6,8 +6,8 @@
  * part that touches the DOM or the event feed.
  */
 
-/** A line stays bright this long, then fades out over the next `TOAST_FADE_MS`. */
-export const TOAST_HOLD_MS = 3500;
+/** A line stays bright this long, then fades out over the next `TOAST_FADE_MS` (five seconds in all). */
+export const TOAST_HOLD_MS = 3000;
 export const TOAST_FADE_MS = 2000;
 /** The first five lines in reading order, the newest brightest. */
 export const TOAST_OPACITY = [1, 0.88, 0.74, 0.58, 0.42];
@@ -18,6 +18,7 @@ export const COMMIT_SHOWN_MS = 20000;
 export const DANMAKU_SHOWN_MS = 30000;
 
 const FALLBACK_REPO = "github.com/maxesisnclaw/myelin-pz-mind";
+const MODEL_NAME = "Myelin";
 
 function text(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -79,6 +80,46 @@ export function vitalRows(snapshot) {
   return rows;
 }
 
+/** The character card: whose life this is, which day and hour, and where it stands. */
+export function characterCard(snapshot) {
+  const who = snapshot && snapshot.character;
+  if (!who) return null;
+  const generation = snapshot.generation && typeof snapshot.generation.generation === "number" ? snapshot.generation.generation : who.generation;
+  return {
+    name: text(who.name) || MODEL_NAME,
+    line: `第 ${Number(generation) || 1} 代 · ${MODEL_NAME}`,
+    day: Number(who.day) || 0,
+    clock: text(who.clock),
+    location: text(who.location),
+  };
+}
+
+/** `第 3 天 19:17` — the game's own survival day and clock. */
+export function gameClock(who) {
+  if (!who) return "";
+  const day = who.day > 0 ? `第 ${who.day} 天` : "";
+  return [day, who.clock].filter((part) => part !== "").join(" ");
+}
+
+/** The 24 h spend line of the AI panel: real local money and the three token kinds. */
+export function costView(snapshot) {
+  const cost = snapshot && snapshot.cost;
+  const symbol = cost && typeof cost.symbol === "string" && cost.symbol !== "" ? cost.symbol : "¥";
+  const local = cost && typeof cost.local === "number" ? cost.local : 0;
+  return {
+    money: `${symbol}${local.toFixed(2)}`,
+    input: millionText(cost && cost.inputM),
+    output: millionText(cost && cost.outputM),
+    cacheRead: millionText(cost && cost.cacheReadM),
+  };
+}
+
+/** Millions already, printed as `0.31M` (or `1.20B` when a day really cost that much). */
+export function millionText(millions) {
+  const value = Number(millions) || 0;
+  return value >= 1000 ? `${(value / 1000).toFixed(2)}B` : `${value.toFixed(2)}M`;
+}
+
 /** What the panel says it is doing right now. */
 export function activityText(snapshot) {
   if (!snapshot) return "待机";
@@ -91,15 +132,10 @@ export function activityText(snapshot) {
 /** The capsule's short state word. */
 export function statusWord(snapshot) {
   if (!snapshot) return "待机";
+  if (snapshot.generation && snapshot.generation.dead === true) return "第 " + (Number(snapshot.generation.generation) || 1) + " 代结束";
   if (snapshot.activeSkill) return "执行中";
   if (snapshot.thinking === true) return "在想事情";
   return "待机";
-}
-
-export function tokensText(tokens) {
-  const value = tokens && typeof tokens === "object" ? tokens : {};
-  const total = (Number(value.input) || 0) + (Number(value.output) || 0) + (Number(value.cacheRead) || 0);
-  return millions(total);
 }
 
 export function millions(value) {
@@ -107,7 +143,7 @@ export function millions(value) {
   if (number >= 1e9) return `${(number / 1e9).toFixed(2)}B`;
   if (number >= 1e6) return `${(number / 1e6).toFixed(2)}M`;
   if (number >= 1e3) return `${(number / 1e3).toFixed(1)}K`;
-  return String(Math.round(number));
+  return number.toFixed(number >= 10 ? 0 : 2);
 }
 
 function element(doc, tag, className, content) {
@@ -132,11 +168,14 @@ function clockText(now) {
 export function render(doc, snapshot, now = Date.now()) {
   if (!snapshot) return;
 
-  setText(doc, "ov-name", text(snapshot.world) || "Myelin");
+  const who = characterCard(snapshot);
+  setText(doc, "ov-name", who ? who.name : text(snapshot.world) || MODEL_NAME);
+  setText(doc, "ov-gen", who ? who.line : `第 1 代 · ${MODEL_NAME}`);
   setText(doc, "ov-status", statusWord(snapshot));
   const capsule = doc.getElementById("ov-status");
   if (capsule) capsule.dataset.busy = snapshot.thinking === true || snapshot.activeSkill ? "true" : "false";
-  setText(doc, "ov-clock", clockText(now));
+  setText(doc, "ov-clock", who ? gameClock(who) : clockText(now));
+  setText(doc, "ov-loc", who ? who.location : "");
 
   const macro = doc.getElementById("ov-macro");
   const goal = snapshot.macroGoal;
@@ -160,10 +199,11 @@ export function render(doc, snapshot, now = Date.now()) {
   setText(doc, "ov-goal", activityText(snapshot));
   setText(doc, "ov-summary", text(snapshot.summaryText));
 
-  setText(doc, "ov-tokens", tokensText(snapshot.tokens));
-  setText(doc, "ov-tok-in", millions(snapshot.tokens && snapshot.tokens.input));
-  setText(doc, "ov-tok-out", millions(snapshot.tokens && snapshot.tokens.output));
-  setText(doc, "ov-tok-cr", millions(snapshot.tokens && snapshot.tokens.cacheRead));
+  const cost = costView(snapshot);
+  setText(doc, "ov-cost-local", cost.money);
+  setText(doc, "ov-tok-in", cost.input);
+  setText(doc, "ov-tok-out", cost.output);
+  setText(doc, "ov-tok-cr", cost.cacheRead);
 
   const toasts = doc.getElementById("ov-toasts");
   if (toasts) {
@@ -206,8 +246,10 @@ export function previewSnapshot(message, repoDisplay, now = Date.now()) {
     tick: 0,
     summaryText: "生命 86% 室内 厨房 最近威胁 6.4 格",
     vitals: { 生命: "86%", 体力: "0.72", 负重: "8.4/11" },
+    character: { name: "Lena", generation: 1, day: 3, clock: "19:17", location: "厨房" },
+    generation: { generation: 1, dead: false, countdownEndsAt: null, remainingSec: null, lastDeath: null },
+    cost: { symbol: "¥", local: 0.42, inputM: 0.31, outputM: 0.05, cacheReadM: 1.26 },
     macroGoal: { title: "把厨房的医疗品搬回安全屋", note: "还差一趟", at: now },
-    tokens: { input: 128400, output: 15600, cacheRead: 962000 },
     toasts: [],
     commits: [{ message, repoDisplay, at: now }],
     danmaku: null,

@@ -1,0 +1,220 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  GenerationCycle,
+  GenerationLedger,
+  saveNameOf,
+  type GenerationObservation,
+  type GenerationReview,
+  type WorldHealth,
+  type WorldPort,
+} from "../src/stream/generation-cycle";
+
+const dirs: string[] = [];
+
+function dataDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "myelin-gen-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function observation(over: Partial<GenerationObservation> = {}): GenerationObservation {
+  return {
+    at: 0,
+    playerDead: true,
+    name: "Lena",
+    gameDay: 3,
+    gameTime: "19:17",
+    zombieKills: 4,
+    summary: "生命 0% 室内 厨房",
+    vitals: { 生命: "0%" },
+    deathCause: "被咬伤（感染）",
+    ...over,
+  };
+}
+
+class FakeWorld implements WorldPort {
+  inGame = true;
+  logouts = 0;
+  created: string[] = [];
+  clicks = 0;
+  stillLoading = 0;
+
+  async health(): Promise<WorldHealth> {
+    return { ok: true, inGame: this.inGame, gameState: this.inGame ? "IngameState" : "MainMenu", playerDead: false, zombieKills: 0 };
+  }
+
+  async safeLogout(_reason: string): Promise<{ ok: boolean; finalState?: string }> {
+    this.logouts += 1;
+    this.inGame = false;
+    return { ok: true, finalState: "MainMenu" };
+  }
+
+  async newSingleplayer(request: { saveName: string }): Promise<{ ok: boolean }> {
+    this.created.push(request.saveName);
+    return { ok: true };
+  }
+
+  async clickToStart(): Promise<{ ok: boolean; stillLoading?: boolean; note?: string }> {
+    this.clicks += 1;
+    if (this.stillLoading > 0) {
+      this.stillLoading -= 1;
+      return { ok: false, stillLoading: true, note: "still_loading" };
+    }
+    this.inGame = true;
+    return { ok: true };
+  }
+}
+
+describe("generation ledger", () => {
+  test("a fresh install starts at generation 1 with the four columns the contract names", () => {
+    const dir = dataDir();
+    const ledger = new GenerationLedger(join(dir, "generations.json"));
+    expect(ledger.generation).toBe(1);
+    expect(ledger.runs).toEqual([]);
+    expect(ledger.lastDeath).toBeNull();
+    expect(JSON.parse(readFileSync(join(dir, "generations.json"), "utf8"))).toEqual({
+      version: 1,
+      generation: 1,
+      runs: [],
+      lastDeath: null,
+    });
+    expect(saveNameOf(1)).toBe("myelin-pz-gen-1");
+    expect(saveNameOf(7)).toBe("myelin-pz-gen-7");
+  });
+
+  test("a damaged file is repaired to a fresh generation 1 instead of the daemon failing to boot", () => {
+    const dir = dataDir();
+    writeFileSync(join(dir, "generations.json"), "{not json", "utf8");
+    const ledger = new GenerationLedger(join(dir, "generations.json"));
+    expect(ledger.generation).toBe(1);
+    expect(ledger.lastDeath).toBeNull();
+  });
+
+  test("advancing writes the new number to disk", () => {
+    const dir = dataDir();
+    const ledger = new GenerationLedger(join(dir, "generations.json"));
+    ledger.advance(2);
+    const reread = new GenerationLedger(join(dir, "generations.json"));
+    expect(reread.generation).toBe(2);
+  });
+});
+
+describe("generation cycle", () => {
+  test("a death is frozen in the ledger at once, with cause, duration, day and kills", async () => {
+    const dir = dataDir();
+    let clock = 1_000_000;
+    const events: string[] = [];
+    const reviews: GenerationReview[] = [];
+    const cycle = new GenerationCycle({
+      dataDir: dir,
+      world: new FakeWorld(),
+      review: async (packet) => {
+        reviews.push(packet);
+      },
+      now: () => clock,
+      onEvent: (event) => events.push(event.kind),
+    });
+    // the life started when the cycle was built
+    clock += 12 * 60_000;
+    cycle.observe(observation({ at: clock }));
+    await new Promise<void>((done) => setTimeout(done, 0));
+    expect(cycle.dead).toBe(true);
+    expect(cycle.view().remainingSec).toBe(30);
+    expect(cycle.ledger.runs).toHaveLength(1);
+    expect(cycle.ledger.runs[0]).toMatchObject({
+      generation: 1,
+      saveName: "myelin-pz-gen-1",
+      aliveMs: 12 * 60_000,
+      gameDays: 3,
+      zombieKills: 4,
+      cause: "被咬伤（感染）",
+    });
+    expect(cycle.ledger.lastDeath?.generation).toBe(1);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]?.cause).toBe("被咬伤（感染）");
+    expect(events).toEqual(["death"]);
+
+    // repeating the observation during the countdown does not record a second death
+    cycle.observe(observation({ at: clock + 1_000 }));
+    expect(cycle.ledger.runs).toHaveLength(1);
+  });
+
+  test("the countdown ends, the new save is made, and the cycle moves to generation 2 with an empty head", async () => {
+    const dir = dataDir();
+    let clock = 5_000_000;
+    const world = new FakeWorld();
+    let starts = 0;
+    const cycle = new GenerationCycle({
+      dataDir: dir,
+      world,
+      review: async () => undefined,
+      onStart: () => {
+        starts += 1;
+      },
+      now: () => clock,
+    });
+
+    cycle.observe(observation({ at: clock }));
+    clock += 29_000;
+    await cycle.tick();
+    expect(world.created).toEqual([]); // still counting down
+
+    clock += 2_000;
+    await cycle.tick();
+    expect(world.logouts).toBe(1);
+    expect(world.created).toEqual(["myelin-pz-gen-2"]);
+    expect(starts).toBe(1);
+    expect(cycle.generation).toBe(2);
+    expect(cycle.dead).toBe(false);
+
+    const persisted = new GenerationLedger(join(dir, "generations.json"));
+    expect(persisted.generation).toBe(2);
+    expect(persisted.runs[0]?.generation).toBe(1);
+  });
+
+  test("a still-loading click is retried until the game accepts it", async () => {
+    const dir = dataDir();
+    let clock = 0;
+    const world = new FakeWorld();
+    world.stillLoading = 2;
+    const cycle = new GenerationCycle({
+      dataDir: dir,
+      world,
+      review: async () => undefined,
+      now: () => clock,
+      clickAttempts: 5,
+      clickRetryMs: 0,
+    });
+    cycle.observe(observation({ at: clock }));
+    clock = 30_000;
+    await cycle.tick();
+    expect(world.clicks).toBe(3);
+    expect(cycle.generation).toBe(2);
+  });
+
+  test("the ledger survives a daemon restart: a second cycle picks the generation up where it was", () => {
+    const dir = dataDir();
+    const first = new GenerationLedger(join(dir, "generations.json"));
+    first.recordDeath({
+      generation: 1,
+      saveName: "myelin-pz-gen-1",
+      startedAt: 0,
+      endedAt: 60_000,
+      aliveMs: 60_000,
+      gameDays: 1,
+      zombieKills: 2,
+      cause: "失血过多",
+    });
+    first.advance(2);
+    const again = new GenerationLedger(join(dir, "generations.json"));
+    expect(again.generation).toBe(2);
+    expect(again.lastDeath?.cause).toBe("失血过多");
+  });
+});

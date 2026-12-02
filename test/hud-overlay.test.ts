@@ -34,6 +34,9 @@ function snapshot(extra: Record<string, unknown> = {}): Record<string, unknown> 
     world: "Myelin",
     summaryText: "Tester 生命 86% 室内 厨房 最近威胁 6.4 格",
     vitals: { 生命: "86%", 负重: "8.4/11" },
+    character: { name: "Lena", generation: 3, day: 12, clock: "19:17", location: "厨房" },
+    generation: { generation: 3, dead: false, countdownEndsAt: null, remainingSec: null, lastDeath: null },
+    cost: { symbol: "¥", local: 1.23, inputM: 0.31, outputM: 0.05, cacheReadM: 1.26 },
     focus: null,
     macroGoal: { title: "把厨房的医疗品搬回安全屋", note: "还差一趟", at: NOW },
     activeSkill: null,
@@ -91,8 +94,8 @@ function fakeDoc(ids: string[]): { doc: Record<string, unknown>; nodes: Map<stri
 }
 
 const OVERLAY_IDS = [
-  "ov-name", "ov-status", "ov-clock", "ov-macro", "ov-macro-title", "ov-macro-note",
-  "ov-vitals", "ov-goal", "ov-summary", "ov-tokens", "ov-tok-in", "ov-tok-out", "ov-tok-cr",
+  "ov-name", "ov-gen", "ov-status", "ov-clock", "ov-loc", "ov-macro", "ov-macro-title", "ov-macro-note",
+  "ov-vitals", "ov-goal", "ov-summary", "ov-cost-local", "ov-tok-in", "ov-tok-out", "ov-tok-cr",
   "ov-toasts", "dm-card", "dm-user", "dm-text", "dm-reply", "cm-card", "cm-msg", "cm-repo",
 ];
 
@@ -192,7 +195,24 @@ describe("overlay page: the rest of the frame", () => {
     expect(nodes.get("ov-vitals")?.textContent).toBe("生命86%负重8.4/11");
     expect(nodes.get("ov-goal")?.textContent).toBe("正在执行 smart_medical · 第 3 步");
     expect(nodes.get("ov-status")?.textContent).toBe("执行中");
-    expect(nodes.get("ov-tokens")?.textContent).toBe("7.1K");
+  });
+
+  test("the character card says whose life it is, which day and where", () => {
+    const { doc, nodes } = fakeDoc(OVERLAY_IDS);
+    overlay.render(doc, snapshot(), NOW);
+    expect(nodes.get("ov-name")?.textContent).toBe("Lena");
+    expect(nodes.get("ov-gen")?.textContent).toBe("第 3 代 · Myelin");
+    expect(nodes.get("ov-clock")?.textContent).toBe("第 12 天 19:17");
+    expect(nodes.get("ov-loc")?.textContent).toBe("厨房");
+  });
+
+  test("the AI panel's top bar is the real 24 h spend and the three token kinds", () => {
+    const { doc, nodes } = fakeDoc(OVERLAY_IDS);
+    overlay.render(doc, snapshot(), NOW);
+    expect(nodes.get("ov-cost-local")?.textContent).toBe("¥1.23");
+    expect(nodes.get("ov-tok-in")?.textContent).toBe("0.31M");
+    expect(nodes.get("ov-tok-out")?.textContent).toBe("0.05M");
+    expect(nodes.get("ov-tok-cr")?.textContent).toBe("1.26M");
   });
 
   test("the activity word says what it is doing, in plain Chinese", () => {
@@ -215,9 +235,9 @@ describe("overlay page: the rest of the frame", () => {
     expect(rows[1]?.kind).toBe("gain");
     expect(rows[4]?.opacity).toBe(0.42);
 
-    const faded = overlay.toastRows(snapshot({ toasts: [toasts[0]] }), NOW + 5000);
-    expect(faded[0]?.opacity).toBeLessThan(0.3);
-    expect(overlay.toastRows(snapshot({ toasts: [toasts[0]] }), NOW + 6000)).toEqual([]);
+    const faded = overlay.toastRows(snapshot({ toasts: [toasts[0]] }), NOW + 4500);
+    expect(faded[0]?.opacity).toBeLessThan(0.5);
+    expect(overlay.toastRows(snapshot({ toasts: [toasts[0]] }), NOW + 5001)).toEqual([]);
   });
 });
 

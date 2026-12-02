@@ -74,6 +74,21 @@ body {
   color: var(--warn-ink);
 }
 
+/* which life this is, next to the character's own name */
+.topbar .gen {
+  flex: none;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.topbar .locale {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .topbar .meta {
   display: flex;
   flex-wrap: wrap;

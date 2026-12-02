@@ -9,14 +9,16 @@
 </head>
 <body data-mode="ai">
   <main id="overlay-root">
-    <!-- top right: who is playing, what it is doing, and the one line of the current objective -->
+    <!-- top right: who is playing, which life this is, and the one line of the current objective -->
     <header class="topbar" id="topbar">
       <div class="row">
         <span class="name" id="ov-name">Myelin</span>
+        <span class="gen" id="ov-gen">第 1 代 · Myelin</span>
         <span class="capsule" id="ov-status">待机</span>
       </div>
       <div class="meta num">
         <span class="clock" id="ov-clock"></span>
+        <span class="locale" id="ov-loc"></span>
       </div>
       <div class="macro-inline" id="ov-macro" hidden>
         <span class="macro-k">主线</span>
@@ -45,7 +47,7 @@
 
       <section class="panel ai" id="panel-ai" aria-label="AI 操作面板">
         <div class="cost" id="ov-cost">
-          <div class="money"><small>AI 累计 tokens</small><b class="num" id="ov-tokens"></b></div>
+          <div class="money"><small>24 小时花费</small><b class="num" id="ov-cost-local"></b></div>
           <div class="tok num">
             <span>输入<b id="ov-tok-in"></b></span>
             <span>输出<b id="ov-tok-out"></b></span>

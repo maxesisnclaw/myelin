@@ -11,6 +11,8 @@ import type { Brain, BrainTurnResult, FocusState, TokenUsage } from "./brain";
 import { moduleKindOf, type MindSandbox } from "./sandbox";
 import { SkillStepDriver, asGuard } from "./stepper";
 import type { MindRepo } from "./mind-repo";
+import type { GenerationCycle, GenerationObservation, GenerationReview, GenerationView } from "../stream/generation-cycle";
+import type { CostWindow } from "../stream/token-cost";
 
 export interface ToastLine {
   id: string;
@@ -53,6 +55,18 @@ export interface ActiveSkill {
   since: number;
 }
 
+export interface CharacterCard {
+  /** The character's own name, from the world. */
+  name: string;
+  generation: number;
+  /** The game's survival day. */
+  day: number;
+  /** `HH:MM` in the world's own clock. */
+  clock: string;
+  /** Room name, or 室外 / 室内 when the world does not name one. */
+  location: string;
+}
+
 export interface RuntimeSnapshot {
   t: number;
   tick: number;
@@ -71,6 +85,9 @@ export interface RuntimeSnapshot {
   toasts: ToastLine[];
   commits: HudCommit[];
   danmaku: DanmakuReply | null;
+  character: CharacterCard | null;
+  generation: GenerationView | null;
+  cost: CostWindow | null;
 }
 
 export type RuntimeEvent =
@@ -82,6 +99,7 @@ export type RuntimeEvent =
   | { type: "activeSkill"; skill: ActiveSkill | null }
   | { type: "tokenCost"; cost: TokenUsage }
   | { type: "danmaku"; reply: DanmakuReply }
+  | { type: "standby"; standby: GenerationView }
   | { type: "error"; error: string };
 
 export interface RuntimeLoopOptions {
@@ -102,6 +120,17 @@ export interface RuntimeLoopOptions {
   brainIntervalMs?: number;
   maxToasts?: number;
   maxCommits?: number;
+  /** The generation cycle the loop observes and stays quiet for; null before it is attached. */
+  generation?: GenerationCycle | null;
+  /** Danmaku waiting for the next wake-up, appended to every trigger. */
+  danmakuFeed?: { take(): string | null };
+  /** The rolling 24 h spend, read fresh for every frame. */
+  cost?: () => CostWindow;
+  /** Fallback name before the first frame names the character. */
+  fallbackName?: string;
+  /** Three failed bridge reads in a row / a good one again: the maintenance doorbell. */
+  onFault?: (kind: string) => void;
+  onHealthy?: () => void;
   onEvent?: (event: RuntimeEvent) => void;
   clock?: () => number;
 }
@@ -125,6 +154,14 @@ function describe(error: unknown): string {
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function numberAt(source: Record<string, unknown>, ...keys: string[]): number {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return 0;
 }
 
 function asView(value: unknown): ViewFrame | null {
@@ -186,6 +223,12 @@ export class RuntimeLoop {
   private skill: { driver: SkillStepDriver; name: string; steps: number; since: number } | null = null;
   private pendingInput: unknown = null;
 
+  private generation: GenerationCycle | null = null;
+  private lastDead = false;
+  private bridgeFaults = 0;
+  private lastKills = 0;
+  private killsSeen = false;
+
   private tickCount = 0;
   private seq = 0;
   private ticking = false;
@@ -223,10 +266,25 @@ export class RuntimeLoop {
       }
       if (event.type === "usage") this.emit({ type: "tokenCost", cost: event.usage });
       if (event.type === "reply") {
-        this.danmaku = { user: "观众", question: brain.takeQuestion(), reply: event.text, at: this.clock() };
+        this.danmaku = {
+          user: event.user !== undefined && event.user !== "" ? event.user : "观众",
+          question: event.question ?? brain.takeQuestion(),
+          reply: event.text,
+          at: this.clock(),
+        };
         this.emit({ type: "danmaku", reply: this.danmaku });
       }
     });
+  }
+
+  /** Hand the loop the generation cycle it observes (and stays quiet for at a death). */
+  attachGeneration(cycle: GenerationCycle): void {
+    this.generation = cycle;
+    this.options.generation = cycle;
+  }
+
+  get isThinking(): boolean {
+    return this.thinking;
   }
 
   subscribe(listener: (event: RuntimeEvent) => void): () => void {
@@ -263,8 +321,18 @@ export class RuntimeLoop {
     try {
       this.ensureSandbox();
       const raw = await this.runSlot("adapter", () => this.options.adapter.raw(), false, this.options.adapterTimeoutMs ?? 8000);
-      if (raw !== null) this.lastRaw = raw;
-      if (this.lastRaw === null) return;
+      if (raw === null) {
+        this.bridgeFaults += 1;
+        if (this.bridgeFaults === 3) this.options.onFault?.("bridge unreadable");
+        this.emit({ type: "snapshot", snapshot: this.getState() });
+        return;
+      }
+      if (this.bridgeFaults > 0) {
+        this.bridgeFaults = 0;
+        this.options.onHealthy?.();
+      }
+      this.lastRaw = raw;
+      this.noteKills(raw);
 
       const view = await this.runSlot(SLOT_PERCEPTION, () => this.ensureSandbox().runPerception(this.lastRaw!.data));
       const frame = asView(view);
@@ -274,13 +342,25 @@ export class RuntimeLoop {
       }
       this.tickCount += 1;
 
-      if (this.skill !== null) {
-        await this.advanceSkill();
-      } else {
-        await this.runReflexChain();
+      const observation = this.observation();
+      if (this.generation !== null && observation !== null) this.generation.observe(observation);
+      const dead = this.generation?.dead === true;
+      if (dead && this.skill !== null) {
+        this.skill.driver.dispose();
+        this.skill = null;
+        this.pendingInput = null;
+        this.emit({ type: "activeSkill", skill: null });
       }
 
-      this.maybeWakeL2();
+      if (!dead) {
+        if (this.skill !== null) {
+          await this.advanceSkill();
+        } else {
+          await this.runReflexChain();
+        }
+        this.maybeWakeL2();
+      }
+      this.noteStandby(dead);
       this.emit({ type: "snapshot", snapshot: this.getState() });
     } finally {
       this.ticking = false;
@@ -306,6 +386,9 @@ export class RuntimeLoop {
       toasts: [...this.toasts],
       commits: [...this.commits],
       danmaku: this.danmaku,
+      character: this.character(),
+      generation: this.generation?.view() ?? null,
+      cost: this.options.cost?.() ?? null,
     };
   }
 
@@ -331,13 +414,15 @@ export class RuntimeLoop {
   /** Wake L2 in the background. A wake that lands while L2 is busy is folded into one more turn. */
   wakeL2(reason: string): void {
     if (this.brain === null) return;
+    const danmaku = this.options.danmakuFeed?.take() ?? null;
+    const trigger = danmaku === null ? reason : `${reason}\n\n${danmaku}`;
     if (this.thinking) {
-      this.queuedWake = reason;
+      this.queuedWake = trigger;
       return;
     }
     this.lastWakeAt = this.clock();
     this.thinking = true;
-    const task = this.runTurn(reason)
+    const task = this.runTurn(trigger)
       .then(() => undefined)
       .catch((error: unknown) => {
         this.emit({ type: "error", error: describe(error) });
@@ -422,6 +507,7 @@ export class RuntimeLoop {
       this.options.adapter.invoke(step.syscall.name, step.syscall.params, this.abort.signal), false, this.options.adapterTimeoutMs ?? 8000);
     this.pendingInput = result ?? { ok: false, error: "the action did not go through" };
     this.lastAction = `${step.syscall.name} ${JSON.stringify(step.syscall.params)}`;
+    if (result !== null && result.ok) this.autoToast(step.syscall.name, step.syscall.params, result);
   }
 
   private async runReflexChain(): Promise<void> {
@@ -455,6 +541,7 @@ export class RuntimeLoop {
     this.lastAction = `${action.name} ${JSON.stringify(action.params)}`;
     const result = await this.runSlot(`syscall:${action.name}`, () =>
       this.options.adapter.invoke(action.name, action.params, this.abort.signal), false, this.options.adapterTimeoutMs ?? 8000);
+    if (result !== null && result.ok) this.autoToast(action.name, action.params, result);
     return result;
   }
 
@@ -464,6 +551,158 @@ export class RuntimeLoop {
     if (this.skill !== null) return;
     if (this.clock() - this.lastWakeAt < interval) return;
     this.wakeL2("有一会儿没做事了：看一眼现场，决定下一步做什么；改代码也行，继续跑也行。");
+  }
+
+  /** A brand-new life: empty `mem`, an empty L2 head, and a wake that says which generation this is. */
+  async resetForNewGeneration(): Promise<void> {
+    this.memory = {};
+    this.danmaku = null;
+    this.lastDispatch = null;
+    if (this.skill !== null) {
+      this.skill.driver.dispose();
+      this.skill = null;
+    }
+    this.pendingInput = null;
+    this.brain?.resetHistory();
+    this.emit({ type: "activeSkill", skill: null });
+    const generation = this.generation?.view().generation ?? 0;
+    this.wakeL2(`第 ${generation} 代开始了：新角色、空记忆，先看清现场再决定第一步做什么。`);
+    await this.whenBrainIdle();
+  }
+
+  /** The cross-generation turn: this life's last minute and the module list, handed to L2 while the audience waits. */
+  async reviewGeneration(packet: GenerationReview): Promise<BrainTurnResult | null> {
+    const brain = this.brain;
+    if (brain === null) return null;
+    const modules = this.mind.listFiles().join("、");
+    const trigger = [
+      `第 ${packet.generation} 代刚刚结束：${packet.cause}。活了约 ${Math.max(1, Math.round(packet.aliveMs / 60_000))} 分钟，撑到第 ${packet.gameDays} 天，击杀 ${packet.zombieKills} 只僵尸。`,
+      "",
+      "这是本代最后 60 秒的遥测：",
+      packet.telemetry,
+      "",
+      `现有软仓模块：${modules === "" ? "（空）" : modules}。`,
+      "",
+      "用 inspect_raw / read_mind 核对现场，把这一次的教训写成代码改动（propose_module）提交到软仓；如果现有逻辑已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。",
+    ].join("\n");
+    this.thinking = true;
+    try {
+      return await brain.runOnce({ trigger, situation: this.situationText() }, this.abort.signal);
+    } finally {
+      this.thinking = false;
+    }
+  }
+
+  /** The character card: whose life this is, which day and hour, and where it stands. */
+  private character(): CharacterCard | null {
+    const state = asRecord(this.lastRaw?.data.state);
+    if (state === null) return null;
+    const gameTime = typeof state.gameTime === "string" ? state.gameTime : "";
+    const match = /(\d{1,2}):(\d{2})\s*$/.exec(gameTime);
+    const roomName = typeof state.roomName === "string" ? state.roomName.trim() : "";
+    const outside = state.isOutside === true;
+    return {
+      name: typeof state.name === "string" && state.name.trim() !== "" ? state.name.trim() : (this.options.fallbackName ?? "Myelin"),
+      generation: this.generation?.view().generation ?? 1,
+      day: numberAt(state, "gameDay") || numberAt(state, "daysSurvived") + 1,
+      clock: match === null ? "" : `${String(Number(match[1])).padStart(2, "0")}:${match[2]}`,
+      location: roomName !== "" ? roomName : outside ? "室外" : "室内",
+    };
+  }
+
+  /** What the generation cycle gets every tick: this frame, in its own terms. */
+  private observation(): GenerationObservation | null {
+    const state = asRecord(this.lastRaw?.data.state);
+    if (state === null) return null;
+    const character = this.character();
+    const injuries = Array.isArray(state.injuries) ? state.injuries.map((entry) => asRecord(entry)).filter((entry): entry is Record<string, unknown> => entry !== null) : [];
+    const bitten = injuries.some((injury) => injury.bitten === true);
+    const bleeding = injuries.some((injury) => injury.bleeding === true && numberAt(injury, "bleedingTime") > 0);
+    const deep = injuries.some((injury) => injury.deepWounded === true);
+    const bodyHealth = numberAt(state, "bodyHealth");
+    const cause = bitten ? "被咬伤（感染）" : bleeding ? "失血过多" : deep ? "重伤不治" : bodyHealth <= 0 ? "伤势过重" : "不明原因";
+    return {
+      at: this.clock(),
+      playerDead: state.playerDead === true,
+      name: character?.name ?? "Myelin",
+      gameDay: character?.day ?? 1,
+      gameTime: character === null ? "" : character.clock,
+      zombieKills: numberAt(state, "zombieKills"),
+      summary: this.view?.summaryText ?? "",
+      vitals: this.vitals(),
+      deathCause: cause,
+    };
+  }
+
+  /** Kill count going up is a line the audience wants even when L2 wrote no toast for it. */
+  private noteKills(raw: RawSnapshot): void {
+    const state = asRecord(raw.data.state);
+    if (state === null) return;
+    const kills = numberAt(state, "zombieKills");
+    if (this.killsSeen && kills > this.lastKills) this.pushToast(`击杀僵尸 +${kills - this.lastKills}`, "gain");
+    this.killsSeen = true;
+    this.lastKills = kills;
+  }
+
+  /** The standby card is a scene, not a frame: announce the transition once on each side. */
+  private noteStandby(dead: boolean): void {
+    if (dead === this.lastDead) return;
+    this.lastDead = dead;
+    const view = this.generation?.view();
+    if (view !== undefined && view !== null) this.emit({ type: "standby", standby: view });
+  }
+
+  /**
+   * The syscall-to-toast fallback: when L2 has not written `ctx.emit` for an action, the bottom-left corner still
+   * tells the audience what happened, in the same plain words.
+   */
+  private autoToast(name: string, params: Record<string, unknown>, result: SyscallStatus): void {
+    const data = asRecord(result.data) ?? {};
+    const item = this.itemName(params.itemId);
+    switch (name) {
+      case "transfer_item": {
+        const to = typeof params.to === "string" ? params.to : "";
+        const count = numberAt(data, "count", "moved") || 1;
+        if (to === "floor" || (to !== "inventory" && !/bag/i.test(to))) this.pushToast(`放下：${item}`, "act");
+        else this.pushToast(`+${count} ${item}`, "gain");
+        return;
+      }
+      case "door_toggle": {
+        const op = typeof params.op === "string" ? params.op : "toggle";
+        const word = op === "close" ? "关门" : op === "lock" ? "锁门" : op === "unlock" ? "开锁" : "开门";
+        this.pushToast(word, "act");
+        return;
+      }
+      case "wear_item":
+        this.pushToast(`穿上 ${item}`, "act");
+        return;
+      case "equip_weapon":
+        this.pushToast(`拿起 ${item}`, "act");
+        return;
+      case "bandage":
+        this.pushToast("包扎伤口", "act");
+        return;
+      case "combat_stance":
+        this.pushToast("进入战斗姿态", "warn");
+        return;
+      case "sleep":
+        this.pushToast("躺下睡觉", "act");
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** An item's display name, from the frame the audience is looking at (never from the syscall arguments). */
+  private itemName(id: unknown): string {
+    if (typeof id !== "number") return "物品";
+    const inventory = asRecord(this.lastRaw?.data.inventory);
+    const items = Array.isArray(inventory?.items) ? inventory.items : [];
+    for (const entry of items) {
+      const item = asRecord(entry);
+      if (item !== null && item.id === id && typeof item.name === "string" && item.name.trim() !== "") return item.name.trim();
+    }
+    return "物品";
   }
 
   private async runSlot<T>(

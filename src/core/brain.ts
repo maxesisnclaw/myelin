@@ -52,8 +52,10 @@ export type BrainEvent =
   | { type: "content"; text: string }
   | { type: "tool"; name: string; ok: boolean }
   | { type: "usage"; usage: TokenUsage }
+  /** One request's own tokens, for a 24 h ledger; `usage` stays the running total. */
+  | { type: "usageDelta"; usage: { input: number; output: number; cacheRead: number; cacheWrite: number } }
   | { type: "focus"; focus: FocusState | null }
-  | { type: "reply"; text: string }
+  | { type: "reply"; text: string; user?: string; question?: string }
   | { type: "error"; error: string };
 
 export interface BrainOptions {
@@ -106,7 +108,16 @@ export const SET_FOCUS_TOOL: BrainToolSpec = {
     properties: {
       title: { type: "string", description: "the main objective, one short line in the audience's language" },
       note: { type: "string", description: "one short supporting line: where it stands or what it waits for" },
-      reply: { type: "string", description: "optional one-line answer to the latest viewer message" },
+      danmaku_reply: {
+        type: "object",
+        description: "optional answer to the latest viewer danmaku, shown on the stream for a few seconds",
+        properties: {
+          user: { type: "string", description: "the viewer's nick, copied from the danmaku block" },
+          question: { type: "string", description: "the viewer's line, shortened if needed" },
+          reply: { type: "string", description: "one short answer in the audience's language, 60 characters at most" },
+        },
+        required: ["reply"],
+      },
     },
     required: ["title"],
   },
@@ -147,8 +158,8 @@ export function buildSystemPrompt(manual: string): string {
     "  失败会原样告诉你原因，成功的提交会立刻出现在直播画面上。回滚一个文件用 `revert_module`，只动那一个文件。",
     "- 想立刻做一个动作，用 `call_syscall`；想把一串动作交给协程慢慢跑，用 `run_skill`。",
     "  新建的协程技能提交后立刻可以运行。",
-    "- 用 `set_focus` 维护当前主线目标：`title` 是观众在画面右上角看到的那一句话，`note` 是补充，",
-    "  `reply` 用来回最近一条弹幕。",
+    "- 用 `set_focus` 维护当前主线目标：`title` 是观众在画面右上角看到的那一句话，`note` 是补充；",
+    "  `danmaku_reply` 用来回最近一条弹幕（`user` / `question` 从弹幕块里抄，`reply` 一句话，60 字以内）。",
     "",
     "## 写提交信息",
     "",
@@ -274,6 +285,14 @@ export class Brain {
     }
   }
 
+  /** A new generation starts with an empty head: the system prompt and the focus survive, nothing else. */
+  resetHistory(): void {
+    const system = this.history[0];
+    if (system === undefined) return;
+    this.history.length = 0;
+    this.history.push(system);
+  }
+
   /** A human (or the HUD) said something: it becomes the next turn's trigger and the danmaku question. */
   async directive(text: string, situation: string, signal?: AbortSignal): Promise<BrainTurnResult> {
     this.pendingQuestion = text.trim();
@@ -324,10 +343,18 @@ export class Brain {
     };
     this.currentFocus = focus;
     this.emit({ type: "focus", focus });
-    const reply = typeof args.reply === "string" ? args.reply.trim() : "";
-    if (reply.length > 0) {
-      this.pendingQuestion = "";
-      this.emit({ type: "reply", text: reply });
+    const reply = asRecord(args.danmaku_reply) ?? (typeof args.reply === "string" ? { reply: args.reply } : null);
+    if (reply !== null) {
+      const text = typeof reply.reply === "string" ? reply.reply.trim() : "";
+      if (text.length > 0) {
+        this.pendingQuestion = "";
+        this.emit({
+          type: "reply",
+          text,
+          user: typeof reply.user === "string" ? reply.user.trim() : undefined,
+          question: typeof reply.question === "string" ? reply.question.trim() : undefined,
+        });
+      }
     }
     return { ok: true, focus };
   }
@@ -386,12 +413,15 @@ export class Brain {
   private accountUsage(raw: Record<string, unknown> | null): void {
     if (raw === null) return;
     const details = asRecord(raw.prompt_tokens_details) ?? {};
-    this.usage.input += numberAt(raw, "prompt_tokens", "input_tokens");
-    this.usage.output += numberAt(raw, "completion_tokens", "output_tokens");
-    this.usage.cacheRead +=
-      numberAt(details, "cached_tokens") +
-      numberAt(raw, "cache_read_input_tokens", "prompt_cache_hit_tokens");
-    this.usage.cacheWrite += numberAt(raw, "cache_creation_input_tokens", "prompt_cache_miss_tokens");
+    const input = numberAt(raw, "prompt_tokens", "input_tokens");
+    const output = numberAt(raw, "completion_tokens", "output_tokens");
+    const cacheRead = numberAt(details, "cached_tokens") + numberAt(raw, "cache_read_input_tokens", "prompt_cache_hit_tokens");
+    const cacheWrite = numberAt(raw, "cache_creation_input_tokens", "prompt_cache_miss_tokens");
+    this.usage.input += input;
+    this.usage.output += output;
+    this.usage.cacheRead += cacheRead;
+    this.usage.cacheWrite += cacheWrite;
+    if (input + output + cacheRead + cacheWrite > 0) this.emit({ type: "usageDelta", usage: { input, output, cacheRead, cacheWrite } });
   }
 
   /** Fold everything older than the newest `keepMessages` into one summary line. Synchronous and lossless enough. */

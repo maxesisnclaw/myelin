@@ -10,10 +10,16 @@
 <body>
   <main id="standby-root">
     <section class="standby-card" aria-label="待机">
-      <p class="st-title">Myelin 正在重新组装自己</p>
-      <p class="st-sub">代码在长，动作在学。画面马上回来。</p>
+      <p class="st-gen" id="st-gen">第 1 代 · Myelin</p>
+      <p class="st-title" id="st-title">Myelin 正在重新组装自己</p>
+      <div class="st-count" id="st-count" hidden>
+        <b class="num" id="st-count-num"></b>
+        <span>秒后回到新的世界</span>
+      </div>
+      <p class="st-death" id="st-death" hidden></p>
+      <p class="st-sub" id="st-sub">代码在长，动作在学。画面马上回来。</p>
+      <p class="st-commit" id="st-commit" hidden></p>
       <p class="st-repo" id="st-repo">github.com/maxesisnclaw/myelin-pz-mind</p>
-      <p class="st-last" id="st-last" hidden></p>
     </section>
   </main>
   <script type="module" src="/standby.js"></script>
