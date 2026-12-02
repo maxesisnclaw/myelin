@@ -68,14 +68,29 @@ export function toastRows(snapshot, now = Date.now()) {
   return rows;
 }
 
-/** The vitals line: the soft layer's own key/value pairs, in its own order. */
+/** The soft layer reports vitals in the adapter's own keys; the audience reads them in Chinese. */
+export const VITAL_LABELS = {
+  health: "生命",
+  bodyHealth: "身体",
+  endurance: "体力",
+  fatigue: "疲劳",
+  hunger: "饥饿",
+  thirst: "口渴",
+  pain: "疼痛",
+  stress: "压力",
+  inventoryWeight: "负重",
+  maxWeight: "负重上限",
+  zombieKills: "击杀",
+};
+
+/** The vitals line: the soft layer's own key/value pairs, in its own order, labelled for the audience. */
 export function vitalRows(snapshot) {
   const vitals = snapshot && typeof snapshot.vitals === "object" && snapshot.vitals !== null ? snapshot.vitals : {};
   const rows = [];
   for (const key of Object.keys(vitals)) {
     const value = vitals[key];
     if (value === null || value === undefined || value === "") continue;
-    rows.push({ key, value: String(value) });
+    rows.push({ key: VITAL_LABELS[key] ?? key, value: String(value) });
   }
   return rows;
 }
