@@ -238,6 +238,16 @@ export class RuntimeLoop {
     this.options = options;
     this.clock = options.clock ?? (() => Date.now());
     this.mind.onCommit((event) => this.handleCommit(event));
+    // the card and `/status` show the mind's newest commits from the moment the daemon boots, not only
+    // the ones this process happened to witness
+    try {
+      const history = options.mind.recentCommits(20);
+      for (const commit of [...history].reverse()) {
+        this.commits.unshift({ message: commit.message, repoDisplay: options.repoDisplay, at: commit.at });
+      }
+    } catch {
+      // an empty or unreadable repository is an empty card, not a failure to boot
+    }
   }
 
   get mind(): MindRepo {
