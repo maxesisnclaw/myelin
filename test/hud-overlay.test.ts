@@ -401,4 +401,9 @@ describe("HUD server", () => {
 
     await reader.cancel();
   });
+
+  test("standby.css hides .st-count when hidden attribute is set (no bare '秒后回到新的世界')", () => {
+    const css = readFileSync(join(PUBLIC_DIR, "standby.css"), "utf8");
+    expect(css).toMatch(/\.st-count\[hidden\]\s*\{\s*display:\s*none;/);
+  });
 });

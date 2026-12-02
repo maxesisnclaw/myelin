@@ -477,6 +477,9 @@ async function run(): Promise<void> {
       try {
         const health = await wiring.adapter.health();
         cell.value = health;
+        const wasDead = generation.dead;
+        generation.observeHealth(health);
+        if (generation.dead !== wasDead) runtime.syncGeneration();
         obs.update({
           inGame: health.inGame,
           playerDead: health.playerDead,
@@ -486,6 +489,7 @@ async function run(): Promise<void> {
         const stream = await obs.getStreamStatus();
         if (stream.ok) livehime.noteOutput(stream.active === true, stream.timecode ?? null);
         await generation.tick();
+        if (generation.dead !== wasDead) runtime.syncGeneration();
       } catch (error) {
         logger.log("health_poll_failed", { error: error instanceof Error ? error.message : String(error) });
       } finally {

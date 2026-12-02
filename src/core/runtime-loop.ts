@@ -807,6 +807,14 @@ export class RuntimeLoop {
     this.lastKills = kills;
   }
 
+  /** Push the latest generation / standby view out to SSE subscribers even when `/state` stopped answering on death. */
+  syncGeneration(): void {
+    const dead = this.generation?.dead === true;
+    if (dead) this.abortInFlight("the generation ended");
+    this.noteStandby(dead);
+    this.emit({ type: "snapshot", snapshot: this.getState() });
+  }
+
   /** The standby card is a scene, not a frame: announce the transition once on each side. */
   private noteStandby(dead: boolean): void {
     if (dead === this.lastDead) return;

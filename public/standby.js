@@ -87,6 +87,12 @@ export function mount(doc, options = {}) {
     const query = options.token ? `?token=${encodeURIComponent(options.token)}` : "";
     source = new EventSource(`/events${query}`);
     source.addEventListener("snapshot", (event) => apply(JSON.parse(event.data)));
+    source.addEventListener("standby", (event) => {
+      const payload = JSON.parse(event.data);
+      if (payload && payload.standby) {
+        apply({ ...(state.snapshot || {}), generation: payload.standby });
+      }
+    });
   }
   draw();
   return {

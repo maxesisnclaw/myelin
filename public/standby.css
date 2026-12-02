@@ -55,6 +55,10 @@ body {
   color: var(--ink-dim);
 }
 
+.st-count[hidden] {
+  display: none;
+}
+
 .st-count b {
   font-size: 3rem;
   font-weight: 800;

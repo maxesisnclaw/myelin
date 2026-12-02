@@ -217,4 +217,26 @@ describe("generation cycle", () => {
     expect(again.generation).toBe(2);
     expect(again.lastDeath?.cause).toBe("失血过多");
   });
+
+  test("observeHealth triggers death and countdown even if /state stopped answering on death", () => {
+    const dir = dataDir();
+    let clock = 10_000;
+    const world = new FakeWorld();
+    const cycle = new GenerationCycle({
+      dataDir: dir,
+      world,
+      review: async () => undefined,
+      now: () => clock,
+      standbyMs: 30_000,
+    });
+    cycle.observe(observation({ at: clock, playerDead: false, gameDay: 2, zombieKills: 3, deathCause: "伤势过重" }));
+    clock = 15_000;
+    cycle.observeHealth({ ok: true, inGame: true, gameState: "IngameState", playerDead: true, zombieKills: 4 });
+    const view = cycle.view();
+    expect(view.dead).toBe(true);
+    expect(view.countdownEndsAt).toBe(45_000);
+    expect(view.remainingSec).toBe(30);
+    expect(view.lastDeath?.gameDays).toBe(2);
+    expect(view.lastDeath?.zombieKills).toBe(4);
+  });
 });

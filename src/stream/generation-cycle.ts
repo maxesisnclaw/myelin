@@ -266,6 +266,29 @@ export class GenerationCycle {
     if (observation.playerDead && this.countdownEndsAt === null && !this.respawning) this.beginDeath(observation);
   }
 
+  /**
+   * Health-poll fallback: once the character dies, `/state` may stop answering before the fast loop reads `playerDead`,
+   * while `/health` still reports `playerDead: true`. Reuse the last frame captured before death and start the countdown.
+   */
+  observeHealth(health: WorldHealth): void {
+    if (!health.playerDead || this.countdownEndsAt !== null || this.respawning) return;
+    const prev = this.lastObservation;
+    const obs: GenerationObservation = prev
+      ? { ...prev, at: this.now(), playerDead: true, zombieKills: Math.max(prev.zombieKills, health.zombieKills ?? 0) }
+      : {
+          at: this.now(),
+          playerDead: true,
+          name: "Myelin",
+          gameDay: 1,
+          gameTime: "",
+          zombieKills: health.zombieKills ?? 0,
+          summary: "",
+          vitals: {},
+          deathCause: "角色阵亡",
+        };
+    this.beginDeath(obs);
+  }
+
   /** Called on a timer (and by the tests): the countdown ends and the new world is made. */
   async tick(): Promise<void> {
     const ends = this.countdownEndsAt;
