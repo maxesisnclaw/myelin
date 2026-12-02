@@ -1,0 +1,95 @@
+import { describe, expect, test } from "bun:test";
+import { PzAdapter, type FetchLike } from "../src/adapters/pz/pz-adapter";
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  body: Record<string, unknown> | null;
+}
+
+function bridge(routes: Record<string, unknown>, calls: RecordedCall[]): FetchLike {
+  return async (url, init) => {
+    const path = new URL(url).pathname;
+    const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+    calls.push({ url, method: init?.method ?? "GET", body });
+    if (!(path in routes)) return new Response(JSON.stringify({ ok: false, error: "no_such_endpoint" }), { status: 404 });
+    return new Response(JSON.stringify(routes[path]), { status: 200, headers: { "content-type": "application/json" } });
+  };
+}
+
+const observationRoutes = {
+  "/state": { ok: true, name: "Tester", bodyHealth: 90 },
+  "/inventory": { ok: true, items: [] },
+  "/ctl/state": { ok: true, frame: 42, armed: true },
+  "/sectors": { ok: true, sectors: [] },
+  "/nearby/doors": { ok: true, doors: [] },
+  "/containers": { ok: true, containers: [] },
+  "/fences": { ok: true, fences: [] },
+};
+
+describe("PzAdapter", () => {
+  test("raw() collects every observation endpoint into one snapshot", async () => {
+    const calls: RecordedCall[] = [];
+    const adapter = new PzAdapter({ fetchImpl: bridge(observationRoutes, calls) });
+
+    const snapshot = await adapter.raw();
+
+    expect(calls).toHaveLength(7);
+    expect(snapshot.seq).toBe(42);
+    expect((snapshot.data.state as { name: string }).name).toBe("Tester");
+    expect(snapshot.data.doors).toEqual({ ok: true, doors: [] });
+    expect(Object.keys(snapshot.data).sort()).toEqual(
+      ["containers", "control", "doors", "fences", "inventory", "sectors", "state", "tick"].sort(),
+    );
+  });
+
+  test("nav_goto becomes a navigate intent with the bridge's own lease", async () => {
+    const calls: RecordedCall[] = [];
+    const adapter = new PzAdapter({ fetchImpl: bridge({ "/ctl/intent": { ok: true, accepted: true } }, calls) });
+
+    const result = await adapter.invoke("nav_goto", { x: 10, y: 20, run: true }, new AbortController().signal);
+
+    expect(result.ok).toBe(true);
+    expect(calls[0]?.url.endsWith("/ctl/intent")).toBe(true);
+    expect(calls[0]?.body).toEqual({
+      kind: "navigate",
+      stance: "goto",
+      anchor: { x: 10, y: 20 },
+      params: { run: true },
+      ttlMs: 12000,
+    });
+  });
+
+  test("door_toggle and release_body are thin passthroughs", async () => {
+    const calls: RecordedCall[] = [];
+    const adapter = new PzAdapter({
+      fetchImpl: bridge({ "/action/door_toggle": { ok: true }, "/ctl/release": { ok: true } }, calls),
+    });
+
+    await adapter.invoke("door_toggle", { objectKey: "door:1,2,0:3", op: "close" }, new AbortController().signal);
+    await adapter.invoke("release_body", { reason: "test" }, new AbortController().signal);
+
+    expect(calls[0]?.method).toBe("POST");
+    expect(calls[1]?.url.endsWith("/ctl/release")).toBe(true);
+    expect(calls[1]?.body).toEqual({ reason: "test" });
+  });
+
+  test("a bridge refusal is reported, not thrown", async () => {
+    const adapter = new PzAdapter({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ok: false, error: "locked" }), { status: 409 }),
+    });
+
+    const result = await adapter.invoke("door_toggle", { objectKey: "door:1,2,0:3" }, new AbortController().signal);
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("locked");
+  });
+
+  test("an unknown syscall fails loudly and locally", async () => {
+    const adapter = new PzAdapter({ fetchImpl: bridge({}, []) });
+    const result = await adapter.invoke("teleport", {}, new AbortController().signal);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("unknown syscall");
+  });
+});

@@ -1,0 +1,16 @@
+{
+  "name": "myelin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A real-time agent kernel: hard environment adapter, sandboxed soft layer in git, coroutine skills.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "verify:live": "bun run scripts/verify-pz-live.ts"
+  },
+  "devDependencies": {
+    "bun-types": "^1.4.2",
+    "typescript": "^5.9.3"
+  }
+}

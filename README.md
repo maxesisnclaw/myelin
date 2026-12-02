@@ -1,0 +1,80 @@
+# Myelin — a real-time agent kernel
+
+Myelin keeps the part of an agent that must never hesitate separate from the part that keeps learning.
+The **hard layer** is typed TypeScript: an environment adapter, a sandbox, a coroutine runner, a git-backed
+soft layer and the tool surface a writing model drives. The **soft layer** is plain JavaScript living in its
+own repository: perception, reflexes and skills that the agent rewrites while it runs.
+
+```
+                 raw state                      view                syscalls
+ environment ──► adapter ──► sandbox ──► perception ──► reflex ──► adapter ──► environment
+                                │                        │
+                                └── skills/*.js ─────────┘        (one generator step at a time)
+                                ▲
+                     mind repository (git) ◄── L2 tools: propose / revert / inspect / run
+```
+
+## Why this shape
+
+* **The adapter is dumb on purpose.** It reports what the world contains and forwards atomic primitives.
+  Every tactic, preference and heuristic lives in the soft layer, where it can be changed without a restart.
+* **The soft layer is a git repository.** Each accepted change is a commit with a real sha, a message and a
+  manifest entry. A module can be rolled back alone; its neighbours are never dragged along.
+* **Skills are generators.** `yield` a syscall, receive its result, continue. Between two steps the guard
+  reflex gets a veto, so a plan can never spend a life to finish a step.
+* **The budget is physical.** Every perception, reflex and generator step runs in a `node:vm` context with a
+  hard 5 ms timeout, a JSON-only boundary, no code generation and no host objects.
+
+## Two gates, both from real failures
+
+1. **Escape and budget.** `require / import / process / eval / Function / globalThis / fetch / Proxy / Reflect /
+   Date / Promise / async / await / setTimeout / while(true) / for(;;)` are refused, `Math` is frozen without
+   `random`, and anything slower than 5 ms is killed.
+2. **Anti-obfuscation floor.** A line over 300 characters after comments are removed, more than six
+   semicolons on one line, a named function shorter than three characters, or a batch of 1–2 letter
+   variables (≥ 10 names and > 35 % of identifiers, with common loop and vector names exempt) is refused.
+
+There is deliberately **no line-count or byte-size limit**: modules grow with the environment's complexity
+and share helpers through `lib/*.js`.
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `src/core/adapter.ts` | environment-agnostic `EnvironmentAdapter`, `RawSnapshot`, `SyscallSpec`, HUD commit event |
+| `src/core/sandbox.ts` | static gates, vm loader for `lib/`, `perception/`, `reflex/`, `skills/`, 5 ms entry points |
+| `src/core/stepper.ts` | parameterized coroutine runner; guard check before every syscall |
+| `src/core/mind-repo.ts` | git-backed mind: propose, commit, push, revert one module, recent history |
+| `src/core/inspect-raw.ts` | L2 drill-down into raw state by path and range, with truncation |
+| `src/core/brain-tools.ts` | the six tools handed to a writing model |
+| `src/adapters/pz/pz-adapter.ts` | a thin Project Zomboid bridge adapter (observations + atomic primitives) |
+| `scripts/verify-pz-live.ts` | read-only live check: raw snapshot → perception → reflexes, no syscalls |
+
+## Soft-layer contract
+
+* `perception/view.js` — `export function project(raw)` → `{ summaryText, signals }`
+* `reflex/*.js` — `export function step(view, raw, mem)` → `{ interrupt?, reason?, action? }`
+* `skills/*.js` — `export const SKILL_META = { name, description, params }` and `function* run(params, ctx)`
+  with `ctx.call(name, params)`, `ctx.emit(text, kind)`, `ctx.done(summary)`, `ctx.raw()`, `ctx.view()`
+* `lib/*.js` — pure helpers, loaded in filename order and exposed as `lib`
+
+## Commands
+
+```sh
+bun install
+bunx tsc --noEmit
+bun test
+bun run scripts/verify-pz-live.ts --mind ../myelin-pz-mind
+```
+
+---
+
+## 中文说明
+
+Myelin 把「一秒内必须反应」的部分和「持续自我改写」的部分分开。硬层是严格类型的 TypeScript：环境 Adapter、
+沙盒、协程运行器、基于 Git 的软层引擎，以及交给写作模型的工具面。软层是独立仓库里的纯 JavaScript：
+perception、reflex、skills，AI 在运行中直接改写它们，过门禁即真实提交并热切换。
+
+设计要点：Adapter 只做原始观测和原子原语，不含玩法策略；软层每次变更都是一个可回滚的真实 commit，
+单文件回滚不牵连其他模块；技能是生成器，每次 `yield` 一个系统调用，执行前先过 4Hz 安全护栏，护栏可立即抢占；
+每个入口都有 5ms 物理预算和 JSON 隔离，禁词与防混淆底线只保留有真实故障支撑的两道，不设人为行数上限。
