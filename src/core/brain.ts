@@ -193,6 +193,43 @@ function numberAt(source: Record<string, unknown>, ...keys: string[]): number {
   return 0;
 }
 
+export interface ParsedUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/**
+ * Normalize one provider usage block into disjoint buckets (`input` = uncached input, `cacheRead` = cached input).
+ * OpenAI/DeepSeek `prompt_tokens` includes cached tokens; Anthropic `input_tokens` already excludes them.
+ */
+export function parseUsageDelta(raw: Record<string, unknown> | null): ParsedUsage | null {
+  if (raw === null) return null;
+  const details = asRecord(raw.prompt_tokens_details) ?? {};
+  const output = Math.max(0, numberAt(raw, "completion_tokens", "output_tokens"));
+  const cacheRead = Math.max(
+    0,
+    numberAt(details, "cached_tokens") || numberAt(raw, "cache_read_input_tokens", "prompt_cache_hit_tokens"),
+  );
+  const cacheWrite = Math.max(0, numberAt(raw, "cache_creation_input_tokens"));
+
+  let input: number;
+  if (typeof raw.prompt_tokens === "number" && Number.isFinite(raw.prompt_tokens)) {
+    const promptTotal = Math.max(0, raw.prompt_tokens);
+    const explicitMiss = raw.prompt_cache_miss_tokens;
+    input =
+      typeof explicitMiss === "number" && Number.isFinite(explicitMiss) && explicitMiss >= 0 && explicitMiss <= promptTotal
+        ? explicitMiss
+        : Math.max(0, promptTotal - cacheRead);
+  } else {
+    input = Math.max(0, numberAt(raw, "input_tokens"));
+  }
+
+  if (input + output + cacheRead + cacheWrite <= 0) return null;
+  return { input, output, cacheRead, cacheWrite };
+}
+
 function emptyUsage(): TokenUsage {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 };
 }
@@ -427,17 +464,13 @@ export class Brain {
   }
 
   private accountUsage(raw: Record<string, unknown> | null): void {
-    if (raw === null) return;
-    const details = asRecord(raw.prompt_tokens_details) ?? {};
-    const input = numberAt(raw, "prompt_tokens", "input_tokens");
-    const output = numberAt(raw, "completion_tokens", "output_tokens");
-    const cacheRead = numberAt(details, "cached_tokens") + numberAt(raw, "cache_read_input_tokens", "prompt_cache_hit_tokens");
-    const cacheWrite = numberAt(raw, "cache_creation_input_tokens", "prompt_cache_miss_tokens");
-    this.usage.input += input;
-    this.usage.output += output;
-    this.usage.cacheRead += cacheRead;
-    this.usage.cacheWrite += cacheWrite;
-    if (input + output + cacheRead + cacheWrite > 0) this.emit({ type: "usageDelta", usage: { input, output, cacheRead, cacheWrite } });
+    const delta = parseUsageDelta(raw);
+    if (delta === null) return;
+    this.usage.input += delta.input;
+    this.usage.output += delta.output;
+    this.usage.cacheRead += delta.cacheRead;
+    this.usage.cacheWrite += delta.cacheWrite;
+    this.emit({ type: "usageDelta", usage: delta });
   }
 
   /** Fold everything older than the newest `keepMessages` into one summary line. Synchronous and lossless enough. */

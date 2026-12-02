@@ -6,7 +6,7 @@
  */
 import type { RawSnapshot } from "./adapter";
 import type { BrainFetch, ChatMessage, LlmConfig, StreamResult, ToolCall } from "./brain";
-import { readCompletion } from "./brain";
+import { parseUsageDelta, readCompletion } from "./brain";
 import type { MindRepo } from "./mind-repo";
 import { inspectRaw } from "./inspect-raw";
 
@@ -493,13 +493,9 @@ export class MindTaskRunner {
   }
 
   private accountUsage(raw: Record<string, unknown>): void {
-    const details = asRecord(raw.prompt_tokens_details) ?? {};
-    const input = numberAt(raw, "prompt_tokens", "input_tokens");
-    const output = numberAt(raw, "completion_tokens", "output_tokens");
-    const cacheRead = numberAt(details, "cached_tokens") + numberAt(raw, "cache_read_input_tokens", "prompt_cache_hit_tokens");
-    const cacheWrite = numberAt(raw, "cache_creation_input_tokens", "prompt_cache_miss_tokens");
-    if (input + output + cacheRead + cacheWrite <= 0) return;
-    this.options.onUsage?.({ input, output, cacheRead, cacheWrite });
+    const delta = parseUsageDelta(raw);
+    if (delta === null) return;
+    this.options.onUsage?.(delta);
   }
 }
 

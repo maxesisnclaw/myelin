@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Brain, buildSystemPrompt, estimateTokens, type ChatMessage } from "../src/core/brain";
+import { Brain, buildSystemPrompt, estimateTokens, parseUsageDelta, type ChatMessage } from "../src/core/brain";
 import type { EnvironmentAdapter, RawSnapshot, SyscallResult } from "../src/core/adapter";
 import type { MindRepo } from "../src/core/mind-repo";
 
@@ -143,7 +143,7 @@ describe("Brain", () => {
     expect(engine.focus?.title).toBe("把房间温度降到 24 度");
     expect(replies).toEqual(["马上就好"]);
     expect(engine.tokens.cacheRead).toBe(800);
-    expect(engine.tokens.input).toBe(1100);
+    expect(engine.tokens.input).toBe(300);
     expect(engine.tokens.calls).toBe(2);
   });
 
@@ -217,5 +217,34 @@ describe("Brain", () => {
   test("a failing endpoint is reported with its status, not swallowed", async () => {
     const engine = brain(async () => new Response("nope", { status: 503 }));
     await expect(engine.runOnce({ trigger: "定时思考", situation: "" })).rejects.toThrow(/HTTP 503/);
+  });
+
+  test("parseUsageDelta separates cached from uncached input across OpenAI, DeepSeek and Anthropic shapes", () => {
+    expect(
+      parseUsageDelta({
+        prompt_tokens: 80_508,
+        completion_tokens: 174,
+        prompt_tokens_details: { cached_tokens: 80_128 },
+      }),
+    ).toEqual({ input: 380, output: 174, cacheRead: 80_128, cacheWrite: 0 });
+
+    expect(
+      parseUsageDelta({
+        prompt_tokens: 10_000,
+        completion_tokens: 200,
+        prompt_cache_hit_tokens: 8_500,
+        prompt_cache_miss_tokens: 1_500,
+        prompt_tokens_details: { cached_tokens: 8_500 },
+      }),
+    ).toEqual({ input: 1_500, output: 200, cacheRead: 8_500, cacheWrite: 0 });
+
+    expect(
+      parseUsageDelta({
+        input_tokens: 1_200,
+        output_tokens: 300,
+        cache_read_input_tokens: 9_000,
+        cache_creation_input_tokens: 500,
+      }),
+    ).toEqual({ input: 1_200, output: 300, cacheRead: 9_000, cacheWrite: 500 });
   });
 });
