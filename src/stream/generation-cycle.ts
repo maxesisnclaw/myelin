@@ -429,8 +429,15 @@ export class GenerationCycle {
         return;
       }
       if (!clicked.stillLoading) {
-        this.log("generation_respawn_click_failed", { attempts: attempt, note: clicked.note ?? "" });
-        return;
+        const health = await this.options.world.health().catch(() => null);
+        if (health?.inGame) {
+          this.log("generation_respawn_clicked", { attempts: attempt, note: "already_in_game" });
+          return;
+        }
+        if (clicked.note !== "not_loading") {
+          this.log("generation_respawn_click_failed", { attempts: attempt, note: clicked.note ?? "" });
+          return;
+        }
       }
       if (delay > 0) await new Promise<void>((done) => setTimeout(done, delay));
     }

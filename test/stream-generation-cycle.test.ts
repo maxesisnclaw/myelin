@@ -239,4 +239,31 @@ describe("generation cycle", () => {
     expect(view.lastDeath?.gameDays).toBe(2);
     expect(view.lastDeath?.zombieKills).toBe(4);
   });
+
+  test("respawn retries through early not_loading until GameLoadingState accepts clickToStart", async () => {
+    const dir = dataDir();
+    let clock = 0;
+    const world = new FakeWorld();
+    let clickCalls = 0;
+    const origClick = world.clickToStart.bind(world);
+    world.clickToStart = async () => {
+      clickCalls += 1;
+      if (clickCalls === 1) return { ok: false, stillLoading: false, note: "not_loading" };
+      if (clickCalls === 2) return { ok: false, stillLoading: true, note: "still_loading" };
+      return origClick();
+    };
+    const cycle = new GenerationCycle({
+      dataDir: dir,
+      world,
+      review: async () => undefined,
+      now: () => clock,
+      clickAttempts: 5,
+      clickRetryMs: 0,
+    });
+    cycle.observe(observation({ at: clock }));
+    clock = 30_000;
+    await cycle.tick();
+    expect(clickCalls).toBe(3);
+    expect(cycle.generation).toBe(2);
+  });
 });

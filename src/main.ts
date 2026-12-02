@@ -488,8 +488,16 @@ async function run(): Promise<void> {
         });
         const stream = await obs.getStreamStatus();
         if (stream.ok) livehime.noteOutput(stream.active === true, stream.timecode ?? null);
-        await generation.tick();
-        if (generation.dead !== wasDead) runtime.syncGeneration();
+        // Never await respawn inside the 1 s poller: respawn takes 30–120 s and blocking here starves
+        // `livehime.noteOutput`, causing the stall detector to restart a healthy RTMP stream every 20 s.
+        void generation.tick().then(
+          () => {
+            if (generation.dead !== wasDead) runtime.syncGeneration();
+          },
+          (error) => {
+            logger.log("generation_tick_failed", { error: error instanceof Error ? error.message : String(error) });
+          },
+        );
       } catch (error) {
         logger.log("health_poll_failed", { error: error instanceof Error ? error.message : String(error) });
       } finally {
