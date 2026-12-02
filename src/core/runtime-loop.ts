@@ -8,6 +8,8 @@
  */
 import type { EnvironmentAdapter, HudCommitEvent, RawSnapshot, SyscallStatus } from "./adapter";
 import type { Brain, BrainTurnResult, FocusState, TokenUsage } from "./brain";
+import { EnvironmentChangelogStore, formatEnvironmentChanges } from "./env-changelog";
+import { FlightRecorder } from "./flight-recorder";
 import { moduleKindOf, type MindSandbox } from "./sandbox";
 import { SkillStepDriver, asGuard } from "./stepper";
 import type { MindRepo } from "./mind-repo";
@@ -132,6 +134,8 @@ export interface RuntimeLoopOptions {
   onFault?: (kind: string) => void;
   onHealthy?: () => void;
   onEvent?: (event: RuntimeEvent) => void;
+  /** Tracks which upstream environment changelog entries have already been announced to L2. */
+  changelogStore?: EnvironmentChangelogStore;
   clock?: () => number;
 }
 
@@ -218,6 +222,8 @@ export class RuntimeLoop {
   private readonly toasts: ToastLine[] = [];
   private readonly commits: HudCommit[] = [];
   private readonly abort = new AbortController();
+  private readonly flight: FlightRecorder;
+  private readonly changelogStore: EnvironmentChangelogStore | null;
 
   private brain: Brain | null = null;
   private detachBrain: (() => void) | null = null;
@@ -254,6 +260,8 @@ export class RuntimeLoop {
   constructor(options: RuntimeLoopOptions) {
     this.options = options;
     this.clock = options.clock ?? (() => Date.now());
+    this.flight = new FlightRecorder({ clock: this.clock });
+    this.changelogStore = options.changelogStore ?? null;
     this.mind.onCommit((event) => this.handleCommit(event));
     // the card and `/status` show the mind's newest commits from the moment the daemon boots, not only
     // the ones this process happened to witness
@@ -366,6 +374,7 @@ export class RuntimeLoop {
       const frame = asView(view);
       if (frame !== null) {
         this.view = frame;
+        if (frame.summaryText.length > 0) this.flight.record("frame", frame.summaryText);
         this.emit({ type: "vitals", vitals: this.vitals() });
       }
       this.tickCount += 1;
@@ -428,7 +437,23 @@ export class RuntimeLoop {
   async runTurn(trigger: string): Promise<BrainTurnResult | null> {
     const brain = this.brain;
     if (brain === null) return null;
-    return brain.runOnce({ trigger, situation: this.situationText() });
+    const { text, unseenIds } = this.prependChangelog(trigger);
+    const result = await brain.runOnce({ trigger: text, situation: this.situationText() });
+    if (unseenIds.length > 0 && !result.aborted) this.changelogStore?.markSeen(unseenIds);
+    return result;
+  }
+
+  /** Expose the last window of black-box flight events (for review or inspection). */
+  flightTrace(windowMs = 30_000): string {
+    return this.flight.snapshot(windowMs, this.clock());
+  }
+
+  private prependChangelog(trigger: string): { text: string; unseenIds: string[] } {
+    if (this.changelogStore === null) return { text: trigger, unseenIds: [] };
+    const unseen = this.changelogStore.unread(this.options.adapter.changelog);
+    if (unseen.length === 0) return { text: trigger, unseenIds: [] };
+    const block = formatEnvironmentChanges(unseen);
+    return { text: `${block}\n\n${trigger}`, unseenIds: unseen.map((entry) => entry.id) };
   }
 
   async directive(text: string): Promise<BrainTurnResult | null> {
@@ -490,6 +515,7 @@ export class RuntimeLoop {
     const driver = new SkillStepDriver(sandbox, name, params);
     this.skill = { driver, name, steps: 0, since: this.clock() };
     this.pendingInput = null;
+    this.flight.record("skill", `start ${name} ${JSON.stringify(params)}`);
     this.emit({ type: "activeSkill", skill: this.activeSkill() });
     return { ok: true, status: "started", skill: name, meta };
   }
@@ -516,7 +542,12 @@ export class RuntimeLoop {
     }
     const result = await this.runSlot(`syscall:${name}`, () =>
       this.options.adapter.invoke(name, params, this.abort.signal), false, this.options.adapterTimeoutMs ?? 8000);
-    return result ?? { ok: false, error: "the action did not go through" };
+    const finalResult = result ?? { ok: false, error: "the action did not go through" };
+    this.flight.record(
+      "syscall",
+      `call ${name} ${JSON.stringify(params)} -> ${finalResult.ok ? "ok" : `FAIL(${finalResult.error ?? "unknown"})`}`,
+    );
+    return finalResult;
   }
 
   private isLongRunning(name: string): boolean {
@@ -539,6 +570,7 @@ export class RuntimeLoop {
     // no wall-clock ceiling here: a sustained action lasts as long as the world says, and the
     // adapter's own request timeouts still bound every HTTP step inside it.
     this.inFlight = inFlight;
+    this.flight.record("syscall", `begin(${kind}) ${name} ${JSON.stringify(params)}`);
     void this.options.adapter
       .invoke(name, params, controller.signal)
       .then((result) => {
@@ -553,10 +585,11 @@ export class RuntimeLoop {
   }
 
   /** Drop a running action: the adapter sees the abort and lets go of the body immediately. */
-  private abortInFlight(_reason: string): void {
+  private abortInFlight(reason: string): void {
     const inFlight = this.inFlight;
     if (inFlight === null) return;
     this.inFlight = null;
+    this.flight.record("syscall", `abort(${inFlight.kind}) ${inFlight.name} reason=${reason}`);
     if (!inFlight.controller.signal.aborted) inFlight.controller.abort("preempted");
   }
 
@@ -566,6 +599,10 @@ export class RuntimeLoop {
     if (inFlight === null || !inFlight.finished) return;
     this.inFlight = null;
     const result: SyscallStatus = inFlight.result ?? { ok: false, error: "the action did not go through" };
+    this.flight.record(
+      "syscall",
+      `end(${inFlight.kind}) ${inFlight.name} -> ${result.ok ? "ok" : `FAIL(${result.error ?? "unknown"})`}`,
+    );
     this.noteSyscallHealth(inFlight, result);
     if (inFlight.kind === "skill") {
       this.pendingInput = result;
@@ -602,6 +639,10 @@ export class RuntimeLoop {
       this.ensureSandbox().runReflex("guard", this.view, raw.data, this.memory));
     const decision = asGuard(guard);
     if (decision?.interrupt === true) {
+      this.flight.record(
+        "reflex",
+        `guard INTERRUPT skill=${session.name} reason=${decision.reason ?? "none"}${decision.action ? ` -> ${decision.action.name} ${JSON.stringify(decision.action.params ?? {})}` : ""}`,
+      );
       this.abortInFlight("guard preempted the skill");
       session.driver.dispose();
       this.skill = null;
@@ -627,6 +668,7 @@ export class RuntimeLoop {
     }
     if (step.kind === "failed") {
       this.skill = null;
+      this.flight.record("skill", `failed ${session.name}: ${step.error}`);
       this.emit({ type: "activeSkill", skill: null });
       this.noteFault(`skills/${session.name}.js`, new Error(step.error), 0);
       this.wakeL2(`技能 ${session.name} 跑到一半出错停下了：${step.error}。看看源码哪里写错了。`);
@@ -634,6 +676,7 @@ export class RuntimeLoop {
     }
     if (step.kind === "done") {
       this.skill = null;
+      this.flight.record("skill", `done ${session.name}: ${step.summary || "ok"}`);
       this.emit({ type: "activeSkill", skill: null });
       this.wakeL2(`技能 ${session.name} 跑完了：${step.summary || "没有总结"}。`);
       return;
@@ -654,6 +697,10 @@ export class RuntimeLoop {
     if (decision?.interrupt !== true) return;
     // the guard's own escape is already running: the same threat does not cut it short
     if (this.inFlight !== null && decision.reason !== undefined && this.inFlight.trigger === decision.reason) return;
+    this.flight.record(
+      "reflex",
+      `guard INTERRUPT busy=${this.inFlight?.name ?? "none"} reason=${decision.reason ?? "none"}${decision.action ? ` -> ${decision.action.name} ${JSON.stringify(decision.action.params ?? {})}` : ""}`,
+    );
     this.abortInFlight("guard preempted a sustained call");
     if (decision.action != null) {
       await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} }, decision.reason);
@@ -674,6 +721,8 @@ export class RuntimeLoop {
       if (decision === null) continue;
       const action = asAction(decision);
       if (action !== null) {
+        const reason = typeof decision.reason === "string" ? decision.reason : "";
+        this.flight.record("reflex", `${slot} -> ${action.name} ${JSON.stringify(action.params)}${reason ? ` (${reason})` : ""}`);
         await this.dispatch(action, slot === "guard" && typeof decision.reason === "string" ? decision.reason : undefined);
         return;
       }
@@ -697,7 +746,13 @@ export class RuntimeLoop {
     }
     const result = await this.runSlot(`syscall:${action.name}`, () =>
       this.options.adapter.invoke(action.name, action.params, this.abort.signal), false, this.options.adapterTimeoutMs ?? 8000);
-    if (result !== null && result.ok) this.autoToast(action.name, action.params, result);
+    if (result !== null) {
+      this.flight.record(
+        "syscall",
+        `reflex ${action.name} ${JSON.stringify(action.params)} -> ${result.ok ? "ok" : `FAIL(${result.error ?? "unknown"})`}`,
+      );
+      if (result.ok) this.autoToast(action.name, action.params, result);
+    }
     return result;
   }
 
@@ -714,6 +769,7 @@ export class RuntimeLoop {
     this.memory = {};
     this.danmaku = null;
     this.lastDispatch = null;
+    this.flight.clear();
     this.abortInFlight("a new generation took the body");
     if (this.skill !== null) {
       this.skill.driver.dispose();
@@ -732,20 +788,27 @@ export class RuntimeLoop {
     const brain = this.brain;
     if (brain === null) return null;
     const modules = this.mind.listFiles().join("、");
-    const trigger = [
+    const flightLog = this.flight.snapshot(30_000, this.clock());
+    const rawTrigger = [
       `第 ${packet.generation} 代刚刚结束：${packet.cause}。活了约 ${Math.max(1, Math.round(packet.aliveMs / 60_000))} 分钟，撑到第 ${packet.gameDays} 天，击杀 ${packet.zombieKills} 只僵尸。`,
       "",
       "这是本代最后 60 秒的遥测：",
       packet.telemetry,
       "",
+      "这是本代最后 30 秒的黑盒轨迹（反射决策 / 技能流转 / 原语调用与报错）：",
+      flightLog,
+      "",
       `现有软仓模块：${modules === "" ? "（空）" : modules}。`,
       "",
-      "用 inspect_raw / read_mind 核对现场，把这一次的教训写成代码改动（propose_module）提交到软仓；如果现有逻辑已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。",
+      "结合黑盒轨迹和遥测定位真正的根因，用 propose_module 提交改进，或用 delete_module 退役多余/过时的技能和无用库；如果现有逻辑已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。",
     ].join("\n");
+    const { text: trigger, unseenIds } = this.prependChangelog(rawTrigger);
     this.thinking = true;
     try {
-      // the cross-generation review is the one foreground turn that may still write a module itself
-      return await brain.runOnce({ trigger, situation: this.situationText() }, this.abort.signal, { allowDirectPropose: true });
+      // the cross-generation review is the one foreground turn that may still write/delete modules itself
+      const result = await brain.runOnce({ trigger, situation: this.situationText() }, this.abort.signal, { allowDirectPropose: true });
+      if (unseenIds.length > 0 && !result.aborted) this.changelogStore?.markSeen(unseenIds);
+      return result;
     } finally {
       this.thinking = false;
     }

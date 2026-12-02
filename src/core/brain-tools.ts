@@ -138,10 +138,24 @@ export const BRAIN_TOOLS: readonly BrainToolSpec[] = [
   },
 ];
 
-/** The foreground surface; `propose_module` is only spliced in for a review turn or an offline test. */
+const DELETE_TOOL: BrainToolSpec = {
+  name: "delete_module",
+  description: "Retire an obsolete or redundant module under skills/ or lib/. Core perception/reflex slots cannot be deleted.",
+  parameters: {
+    type: "object",
+    properties: {
+      path: stringSchema("module path under skills/ or lib/, e.g. skills/old_walk.js"),
+      commit_message: stringSchema("git commit subject, in the audience's plain language"),
+      reason: stringSchema("why this module is retired"),
+    },
+    required: ["path", "commit_message", "reason"],
+  },
+};
+
+/** The foreground surface; direct write/delete tools are only spliced in for a review turn or an offline test. */
 export function brainToolsFor(allowDirectPropose: boolean): BrainToolSpec[] {
   if (!allowDirectPropose) return [...BRAIN_TOOLS];
-  return [...BRAIN_TOOLS.slice(0, 2), PROPOSE_TOOL, ...BRAIN_TOOLS.slice(2)];
+  return [...BRAIN_TOOLS.slice(0, 2), PROPOSE_TOOL, DELETE_TOOL, ...BRAIN_TOOLS.slice(2)];
 }
 
 function requireString(args: Record<string, unknown>, key: string): string {
@@ -217,6 +231,20 @@ export async function executeBrainTool(
       }
       case "revert_module": {
         const result = deps.mind.revertFile(requireString(args, "path"), requireString(args, "reason"));
+        return { ok: true, ...result };
+      }
+      case "delete_module": {
+        if (deps.allowDirectPropose !== true) {
+          return {
+            ok: false,
+            error: "前台不直接删模块：用 spawn_mind_task 把清理目标派给后台工程师，自己继续让角色行动。",
+          };
+        }
+        const result = deps.mind.deleteFile(
+          requireString(args, "path"),
+          requireString(args, "reason"),
+          requireString(args, "commit_message"),
+        );
         return { ok: true, ...result };
       }
       case "run_skill": {

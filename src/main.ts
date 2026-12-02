@@ -13,6 +13,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { PzAdapter } from "./adapters/pz/pz-adapter";
 import { Brain, type LlmConfig } from "./core/brain";
+import { EnvironmentChangelogStore } from "./core/env-changelog";
 import { describeMindTaskResult, MindTaskRunner } from "./core/mind-task";
 import { MindRepo } from "./core/mind-repo";
 import { RuntimeLoop } from "./core/runtime-loop";
@@ -218,6 +219,8 @@ export function wire(config: MyelinConfig): Wiring {
   const inboxHolder: { current: DanmakuInbox | null } = { current: null };
   const healthCell: HealthCell = { value: null };
 
+  const changelogStore = new EnvironmentChangelogStore(join(config.dataDir, "seen-env-changes.json"));
+
   const runtime = new RuntimeLoop({
     adapter,
     mind,
@@ -227,6 +230,7 @@ export function wire(config: MyelinConfig): Wiring {
     fallbackName: config.characterName,
     cost: () => tokens.window(),
     danmakuFeed: { take: () => inboxHolder.current?.take() ?? null },
+    changelogStore,
     onFault: (kind) => ping.noteCrash(kind),
     onHealthy: () => ping.noteRecovered(),
     onEvent: () => undefined,

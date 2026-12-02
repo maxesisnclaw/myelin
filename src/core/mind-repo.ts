@@ -261,6 +261,51 @@ export class MindRepo {
     return { sha, shortSha, message, files: event.files, kind: "revert" };
   }
 
+  /**
+   * Retire a redundant or obsolete skill/helper module. Core slots (`perception/*`, `reflex/*`) cannot be deleted.
+   * Validates the remaining repository in the sandbox before touching disk so broken lib references are refused.
+   */
+  deleteFile(relPath: string, reason: string, message?: string): ProposeResult {
+    const path = normalizeModulePath(relPath);
+    const kind = moduleKindOf(path);
+    if (kind !== "skill" && kind !== "lib") {
+      throw new MindRepoError(`cannot delete core module ${path}: only skills/*.js and lib/*.js may be retired`);
+    }
+    const absolute = join(this.dir, path);
+    if (!existsSync(absolute)) {
+      throw new MindRepoError(`no such module to delete: ${path}`);
+    }
+
+    const tree = this.readTree();
+    const remaining = tree.files.filter((file) => file.path !== path);
+    const validated = this.validateOrThrow(remaining, path);
+
+    rmSync(absolute, { force: true });
+    const manifest = tree.manifest;
+    delete manifest.modules[path];
+    this.writeManifest(manifest);
+
+    const commitMessage = truncate(message || `retire(${path}): ${reason}`, 200);
+    this.git(["add", "--all"]);
+    this.commit(commitMessage);
+
+    const sha = this.git(["rev-parse", "HEAD"]);
+    const shortSha = this.git(["rev-parse", "--short", "HEAD"]);
+    this.currentSandbox = validated;
+    this.pushInBackground(MIND_AUTHOR);
+
+    const event: HudCommitEvent = {
+      sha,
+      shortSha,
+      message: commitMessage,
+      files: [path, MANIFEST_PATH],
+      kind: "delete",
+      at: Date.now(),
+    };
+    this.publish(event);
+    return { sha, shortSha, message: commitMessage, files: event.files, kind: "delete" };
+  }
+
   recentCommits(limit = 10): CommitRecord[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new MindRepoError(`recentCommits limit must be an integer between 1 and 100, got ${limit}`);

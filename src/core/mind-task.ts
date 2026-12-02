@@ -24,7 +24,7 @@ export interface MindTaskCommit {
   shortSha: string;
   message: string;
   files: string[];
-  kind: "add" | "update" | "revert";
+  kind: "add" | "update" | "revert" | "delete";
 }
 
 export interface MindTaskResult {
@@ -119,6 +119,20 @@ export const MIND_TASK_TOOLS: readonly MindTaskToolSpec[] = [
       required: ["path", "reason"],
     },
   },
+  {
+    name: "delete_module",
+    description:
+      "Retire an obsolete or redundant module under skills/ or lib/. Core perception/reflex slots cannot be deleted; sandbox load gate still runs.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "module path under skills/ or lib/, e.g. skills/old_walk.js" },
+        commit_message: { type: "string", description: "git commit subject, in the audience's plain language" },
+        reason: { type: "string", description: "why this module is retired" },
+      },
+      required: ["path", "commit_message", "reason"],
+    },
+  },
 ];
 
 export interface MindTaskRunnerOptions {
@@ -138,6 +152,10 @@ export interface MindTaskRunnerOptions {
   clock?: () => number;
   maxRounds?: number;
   maxQueued?: number;
+  /** Max retries for transient network / 5xx disconnects on a single model call (default 3). */
+  maxRequestRetries?: number;
+  /** Initial backoff delay in ms before the first retry (default 1500). */
+  retryBaseMs?: number;
 }
 
 interface RunningTask {
@@ -172,6 +190,11 @@ function requireString(args: Record<string, unknown>, key: string): string {
     throw new Error(`tool argument "${key}" must be a non-empty string`);
   }
   return value;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function safeText(response: Response): Promise<string> {
@@ -215,6 +238,7 @@ export function buildMindTaskPrompt(manual: string): string {
     "- `propose_module`：写或替换一个模块，给出完整文件内容。它会跑静态门禁、全量加载冒烟和一次真实 git 提交；",
     "  成功立刻生效，失败会原样告诉你原因。一次只改一个文件。",
     "- `revert_module`：把一个模块回滚到上一版，只动那一个文件。",
+    "- `delete_module`：退役不再需要、重复或已被合并的 `skills/*.js` 或无引用 `lib/*.js`（核心感知与反射不可删），同样过全量加载冒烟并真实提交，保持软仓精干。",
     "你没有 `call_syscall` / `run_skill`：身体由前台驾驶，你只写代码。",
     "",
     "## 怎么干",
@@ -440,10 +464,19 @@ export class MindTaskRunner {
           task.commits.push({ sha: result.sha, shortSha: result.shortSha, message: result.message, files: [...result.files], kind: result.kind });
           return { ok: true, ...result };
         }
+        case "delete_module": {
+          const result = this.options.mind.deleteFile(
+            requireString(args, "path"),
+            requireString(args, "reason"),
+            requireString(args, "commit_message"),
+          );
+          task.commits.push({ sha: result.sha, shortSha: result.shortSha, message: result.message, files: [...result.files], kind: result.kind });
+          return { ok: true, ...result };
+        }
         default:
           return {
             ok: false,
-            error: `后台工程师没有 ${call.function.name} 这个工具：只有 inspect_raw / read_mind / propose_module / revert_module，身体由前台驾驶。`,
+            error: `后台工程师没有 ${call.function.name} 这个工具：只有 inspect_raw / read_mind / propose_module / revert_module / delete_module，身体由前台驾驶。`,
           };
       }
     } catch (error) {
@@ -475,21 +508,53 @@ export class MindTaskRunner {
     if (config.temperature !== undefined) body.temperature = config.temperature;
     if (config.maxTokens !== undefined) body.max_tokens = config.maxTokens;
 
-    let response: Response;
-    try {
-      response = await this.fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body) });
-    } catch (error) {
-      throw new Error(`后台任务的模型端点连不上：${describe(error)}`);
+    const maxRetries = Math.max(0, this.options.maxRequestRetries ?? 3);
+    const retryBaseMs = Math.max(0, this.options.retryBaseMs ?? 1500);
+    let lastError: Error | null = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      let response: Response;
+      try {
+        response = await this.fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body) });
+      } catch (error) {
+        lastError = new Error(`后台任务的模型端点连不上：${describe(error)}`);
+        if (attempt < maxRetries) {
+          await sleepMs(retryBaseMs * 2 ** attempt);
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (!response.ok) {
+        const detail = await safeText(response);
+        const retryable = response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504;
+        lastError = new Error(`后台任务的模型返回 HTTP ${response.status}: ${detail.slice(0, 300)}`);
+        if (retryable && attempt < maxRetries) {
+          await sleepMs(retryBaseMs * 2 ** attempt);
+          continue;
+        }
+        throw lastError;
+      }
+
+      const usages: Array<Record<string, unknown>> = [];
+      try {
+        const result = await readCompletion(
+          response,
+          () => undefined,
+          (usage) => usages.push(usage),
+        );
+        for (const usage of usages) this.accountUsage(usage);
+        return result;
+      } catch (error) {
+        lastError = new Error(`后台任务的模型连接中途断开：${describe(error)}`);
+        if (attempt < maxRetries) {
+          await sleepMs(retryBaseMs * 2 ** attempt);
+          continue;
+        }
+        throw lastError;
+      }
     }
-    if (!response.ok) {
-      const detail = await safeText(response);
-      throw new Error(`后台任务的模型返回 HTTP ${response.status}: ${detail.slice(0, 300)}`);
-    }
-    return readCompletion(
-      response,
-      () => undefined,
-      (usage) => this.accountUsage(usage),
-    );
+    throw lastError ?? new Error("后台任务的模型调用失败");
   }
 
   private accountUsage(raw: Record<string, unknown>): void {
@@ -506,7 +571,12 @@ export function describeMindTaskResult(result: MindTaskResult): string {
   }
   const files = [...new Set(result.commits.flatMap((commit) => commit.files))].filter((file) => file !== "manifest.json");
   if (files.length === 0) return `后台编码任务已完成：${result.summary || "核对了一遍，没有需要改的。"}`;
-  const subject = files.some((file) => file.startsWith("skills/")) ? "提交了新技能" : "提交了改动";
+  const allDeletes = result.commits.length > 0 && result.commits.every((commit) => commit.kind === "delete");
+  const subject = allDeletes
+    ? "退役了冗余模块"
+    : files.some((file) => file.startsWith("skills/"))
+      ? "提交了新技能"
+      : "提交了改动";
   const detail = result.summary.trim() === "" ? "" : `（${result.summary.trim()}）`;
   return `后台编码任务已完成：${subject} ${files.join("、")}${detail}，现在可以直接 run_skill 或让角色继续。`;
 }

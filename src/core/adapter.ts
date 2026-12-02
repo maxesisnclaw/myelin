@@ -30,13 +30,20 @@ export interface SyscallSpec {
   longRunning?: boolean;
 }
 
+/** One factual change in the underlying environment or adapter, announced once to the soft layer. */
+export interface EnvironmentChange {
+  id: string;
+  at: string;
+  summary: string;
+}
+
 /** A commit in the soft-layer repository, shaped for a heads-up display. */
 export interface HudCommitEvent {
   sha: string;
   shortSha: string;
   message: string;
   files: string[];
-  kind: "add" | "update" | "revert";
+  kind: "add" | "update" | "revert" | "delete";
   at: number;
 }
 
@@ -48,6 +55,8 @@ export interface EnvironmentAdapter {
    * It is spliced into the thinking layer's system prompt verbatim; it must describe mechanisms, never tactics.
    */
   readonly manual?: string;
+  /** Factual changelog of upstream environment/adapter updates; unseen entries are announced once to L2. */
+  readonly changelog?: readonly EnvironmentChange[];
   raw(): Promise<RawSnapshot>;
   invoke(syscall: string, params: Record<string, unknown>, signal: AbortSignal): Promise<SyscallResult>;
   /** Safe stop: leave the world in a resting state. Optional for environments with no motion. */

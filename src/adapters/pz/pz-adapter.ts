@@ -2,7 +2,7 @@
  * Project Zomboid, as a thin raw adapter. It fetches the bridge's observations and forwards atomic
  * primitives. No tactics, no trimming, no opinions about the game live here — that is the soft layer's job.
  */
-import type { EnvironmentAdapter, RawSnapshot, SyscallResult, SyscallSpec } from "../../core/adapter";
+import type { EnvironmentAdapter, EnvironmentChange, RawSnapshot, SyscallResult, SyscallSpec } from "../../core/adapter";
 import { readFileSync } from "node:fs";
 import { attachLandmarks, extractLandmarks, parseObjectsLua, type Landmark } from "./pz-landmarks";
 import { PZ_WORLD_MANUAL } from "./pz-world-spec";
@@ -236,10 +236,26 @@ export const PZ_SYSCALLS: readonly SyscallSpec[] = [
   }),
 ];
 
+export const PZ_ENVIRONMENT_CHANGELOG: readonly EnvironmentChange[] = [
+  {
+    id: "pz-compass-zh-en-2026-12-02",
+    at: "2026-12-02",
+    summary:
+      "nav_head 与 combat_stance 的方位参数现在统一直接支持英文 8 向罗盘（N/NE/E/SE/S/SW/W/NW），也兼容中文方位；不再需要硬把方位翻成中文才能发送。",
+  },
+  {
+    id: "pz-starter-clothing-2026-12-03",
+    at: "2026-12-03",
+    summary:
+      "Bridge 0.7.6 修复了自动新建存档未走原生默认着装流程的问题：从新开世代起，角色出生默认穿着游戏标准的初始衣裤、袜子与鞋子（shoesCondition > 0），不再光身赤脚开局；原有赤脚/找鞋代码仍可在将来鞋子磨坏或脱落后作为兜底，但「开局必赤脚」的前提已不成立。",
+  },
+];
+
 export class PzAdapter implements EnvironmentAdapter {
   readonly name = "project-zomboid";
   readonly syscalls = PZ_SYSCALLS;
   readonly manual = PZ_WORLD_MANUAL;
+  readonly changelog = PZ_ENVIRONMENT_CHANGELOG;
 
   private readonly baseUrl: string;
   private readonly fetchImpl: FetchLike;

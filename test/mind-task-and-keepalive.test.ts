@@ -351,7 +351,7 @@ describe("background mind task", () => {
     expect(background.seen[0]?.messages[0]?.content).toContain("软仓契约");
     expect(background.seen[0]?.messages[1]?.content).toContain("[后台任务]");
     expect(background.seen[0]?.messages[1]?.content).toContain("最近威胁");
-    expect(background.seen[0]?.tools).toEqual(["inspect_raw", "read_mind", "propose_module", "revert_module"]);
+    expect(background.seen[0]?.tools).toEqual(["inspect_raw", "read_mind", "propose_module", "revert_module", "delete_module"]);
 
     // the foreground was woken with the result, ready to run the new skill
     const wake = fore.seen.at(-1)?.messages.at(-1)?.content ?? "";
@@ -382,7 +382,7 @@ describe("background mind task", () => {
     const first = toolMessages[0] ?? "";
     expect(first).toContain("只有");
     expect(first).toContain("call_syscall");
-    expect(background.seen[0]?.tools).toEqual(["inspect_raw", "read_mind", "propose_module", "revert_module"]);
+    expect(background.seen[0]?.tools).toEqual(["inspect_raw", "read_mind", "propose_module", "revert_module", "delete_module"]);
     expect(runner.status().recent[0]?.status).toBe("done");
     expect(runner.status().recent[0]?.commits).toEqual([]);
   });
