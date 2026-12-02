@@ -22,6 +22,16 @@ interface OverlayModule {
 }
 
 let overlay: OverlayModule;
+let standby: {
+  standbyView: (snapshot: unknown, now?: number) => {
+    gen: string;
+    title: string;
+    countdown: number | null;
+    death: string;
+    commit: string;
+    repo: string;
+  };
+};
 const NOW = 1_700_000_000_000;
 
 function snapshot(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -121,6 +131,39 @@ class FakeSource implements HudSource {
 
 beforeAll(async () => {
   overlay = (await import(pathToFileURL(join(PUBLIC_DIR, "overlay.js")).href)) as OverlayModule;
+  standby = (await import(pathToFileURL(join(PUBLIC_DIR, "standby.js")).href)) as typeof standby;
+});
+
+describe("standby page", () => {
+  test("counts down, names the cause of the last life, and shows the newest thing the AI wrote", () => {
+    const dead = {
+      generation: {
+        generation: 2,
+        dead: true,
+        countdownEndsAt: NOW + 12_000,
+        remainingSec: 12,
+        lastDeath: { generation: 1, cause: "失血过多", at: NOW - 60_000, aliveMs: 600_000, gameDays: 2, zombieKills: 5 },
+      },
+      commits: [{ message: MESSAGE, repoDisplay: REPO, at: NOW - 5_000 }],
+    };
+    const view = standby.standbyView(dead, NOW);
+    expect(view.gen).toBe("第 2 代 · Myelin");
+    expect(view.title).toBe("第 2 代结束");
+    expect(view.countdown).toBe(12);
+    expect(view.death).toContain("失血过多");
+    expect(view.death).toContain("第 2 天");
+    expect(view.commit).toContain(MESSAGE);
+    expect(view.repo).toBe(REPO);
+    expect(standby.standbyView(dead, NOW + 13_000).countdown).toBe(0);
+  });
+
+  test("a live generation shows no countdown at all", () => {
+    const alive = { generation: { generation: 3, dead: false, countdownEndsAt: null, remainingSec: null, lastDeath: null }, commits: [] };
+    const view = standby.standbyView(alive, NOW);
+    expect(view.countdown).toBeNull();
+    expect(view.title).toContain("Myelin");
+    expect(view.repo).toBe(REPO);
+  });
 });
 
 describe("overlay page: the commit card", () => {
