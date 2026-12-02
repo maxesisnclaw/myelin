@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>直播叠加层</title>
+  <link rel="stylesheet" href="/live.css">
+  <link rel="stylesheet" href="/overlay.css">
+</head>
+<body data-mode="ai">
+  <main id="overlay-root">
+    <!-- top right: who is playing, what it is doing, and the one line of the current objective -->
+    <header class="topbar" id="topbar">
+      <div class="row">
+        <span class="name" id="ov-name">Myelin</span>
+        <span class="capsule" id="ov-status">待机</span>
+      </div>
+      <div class="meta num">
+        <span class="clock" id="ov-clock"></span>
+      </div>
+      <div class="macro-inline" id="ov-macro" hidden>
+        <span class="macro-k">主线</span>
+        <span class="macro-v" id="ov-macro-title"></span>
+        <span class="macro-d num" id="ov-macro-note"></span>
+      </div>
+    </header>
+
+    <!-- bottom right: one column, anchored in the corner. A viewer reply, a fresh commit and the panel
+         share this column from the top, so nothing ever overlaps whatever height the panel has. -->
+    <div class="br-stack" id="br-stack">
+      <section class="dm-card" id="dm-card" aria-label="弹幕回复" hidden>
+        <p class="dm-q"><b class="dm-user" id="dm-user"></b><span class="dm-text" id="dm-text"></span></p>
+        <p class="dm-a" id="dm-reply"></p>
+      </section>
+
+      <!-- the approved commit card: what the AI just wrote into itself, in one plain sentence -->
+      <section class="cm-card" id="cm-card" aria-label="AI 代码更新" hidden>
+        <div class="cm-head">
+          <span class="cm-tag">AI 刚提交了新代码</span>
+          <span class="cm-time">刚刚</span>
+        </div>
+        <p class="cm-msg" id="cm-msg"></p>
+        <p class="cm-repo" id="cm-repo"></p>
+      </section>
+
+      <section class="panel ai" id="panel-ai" aria-label="AI 操作面板">
+        <div class="cost" id="ov-cost">
+          <div class="money"><small>AI 累计 tokens</small><b class="num" id="ov-tokens"></b></div>
+          <div class="tok num">
+            <span>输入<b id="ov-tok-in"></b></span>
+            <span>输出<b id="ov-tok-out"></b></span>
+            <span class="cr">缓存读<b id="ov-tok-cr"></b></span>
+          </div>
+        </div>
+        <div class="body">
+          <div class="vitals" id="ov-vitals"></div>
+          <div class="facts">
+            <span class="goal" id="ov-goal"></span>
+          </div>
+          <p class="decision" id="ov-summary"></p>
+        </div>
+      </section>
+    </div>
+
+    <!-- bottom left: what it just did. No plate, no border: bold white words with a hard black outline. -->
+    <div class="toasts" id="ov-toasts" aria-live="polite"></div>
+  </main>
+  <script type="module" src="/overlay.js"></script>
+</body>
+</html>

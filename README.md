@@ -37,17 +37,38 @@ own repository: perception, reflexes and skills that the agent rewrites while it
 There is deliberately **no line-count or byte-size limit**: modules grow with the environment's complexity
 and share helpers through `lib/*.js`.
 
+## Two loops, one repository
+
+The **fast loop** (`src/core/runtime-loop.ts`) runs at 4 Hz: read the world, project it, then evaluate
+`guard → tactics → motion → idle`, or advance a running coroutine exactly one `yield`. A guard answer with
+`interrupt: true` abandons the coroutine on the spot, performs its action and wakes the slow loop.
+
+Failures are contained per slot. Three consecutive faults in `perception/view.js` or one reflex file roll back
+that one file (`revertFile`) and nothing else — the other slots, the running skills and the world keep going.
+
+**L2** (`src/core/brain.ts`) is an OpenAI-compatible streaming chat loop with the six soft-layer tools plus
+`set_focus`. One turn can chain `inspect_raw → read_mind → propose_module → run_skill` without a restart; the
+system prompt is the adapter's own primitive manual plus the soft-layer contract, and nothing else. Above a
+soft context ceiling the oldest messages fold into one summary line.
+
 ## Layout
 
 | Path | Role |
 | --- | --- |
-| `src/core/adapter.ts` | environment-agnostic `EnvironmentAdapter`, `RawSnapshot`, `SyscallSpec`, HUD commit event |
+| `src/core/adapter.ts` | environment-agnostic `EnvironmentAdapter`, `RawSnapshot`, `SyscallSpec`, the primitive manual, HUD commit event |
 | `src/core/sandbox.ts` | static gates, vm loader for `lib/`, `perception/`, `reflex/`, `skills/`, 5 ms entry points |
-| `src/core/stepper.ts` | parameterized coroutine runner; guard check before every syscall |
-| `src/core/mind-repo.ts` | git-backed mind: propose, commit, push, revert one module, recent history |
+| `src/core/stepper.ts` | parameterized coroutine runner; guard check before every syscall, plus a one-step-at-a-time driver |
+| `src/core/mind-repo.ts` | git-backed mind: propose, commit, push, revert one module, recent history, commit listeners |
 | `src/core/inspect-raw.ts` | L2 drill-down into raw state by path and range, with truncation |
 | `src/core/brain-tools.ts` | the six tools handed to a writing model |
-| `src/adapters/pz/pz-adapter.ts` | a thin Project Zomboid bridge adapter (observations + atomic primitives) |
+| `src/core/brain.ts` | L2: streaming chat loop, tool rounds, focus, usage/cache accounting, context folding |
+| `src/core/runtime-loop.ts` | the 4 Hz loop, per-module fault isolation and rollback, the stream snapshot and events |
+| `src/hud/server.ts` | HTTP + SSE shell: `/overlay`, `/standby`, `/events`, `/status`, `POST /directive` (127.0.0.1:18999) |
+| `public/` | the transparent 1920×1080 overlay, the standby page, their CSS and the pure render functions |
+| `src/adapters/pz/pz-adapter.ts` | a thin Project Zomboid bridge adapter (observations + atomic primitives + landmarks) |
+| `src/adapters/pz/pz-world-spec.ts` | the PZ primitive manual: raw state, the 15 syscalls, engine facts — no tactics |
+| `src/adapters/pz/pz-landmarks.ts` | pure `objects.lua` parsing, zone clustering and nearby landmarks |
+| `src/main.ts` | CLI entry: `MYELIN_*` env → adapter, mind, brain, loop, HUD |
 | `scripts/verify-pz-live.ts` | read-only live check: raw snapshot → perception → reflexes, no syscalls |
 
 ## Soft-layer contract
@@ -65,7 +86,24 @@ bun install
 bunx tsc --noEmit
 bun test
 bun run scripts/verify-pz-live.ts --mind ../myelin-pz-mind
+bun run src/main.ts --check     # build everything, print the wiring, touch nothing
+bun run src/main.ts             # the real thing: adapter, 4 Hz loop, L2, HUD on 127.0.0.1:18999
 ```
+
+Everything the entry point needs is a `MYELIN_*` environment variable (or a `.env`): `MYELIN_BRIDGE_URL`,
+`MYELIN_OBJECTS_LUA`, `MYELIN_LLM_BASE_URL` / `MYELIN_LLM_API_KEY` / `MYELIN_LLM_MODEL` / `MYELIN_LLM_MAX_TOKENS`,
+`MYELIN_MIND_DIR`, `MYELIN_DEPLOY_KEY_PATH`, `MYELIN_AUTO_PUSH`, `MYELIN_REPO_DISPLAY`, `MYELIN_HUD_PORT` /
+`MYELIN_HUD_HOST` / `MYELIN_HUD_TOKEN`, `MYELIN_TICK_MS`, `MYELIN_BRAIN_INTERVAL_MS`.
+
+## Stream shell
+
+| Route | What it is |
+| --- | --- |
+| `GET /overlay` | the transparent 1920×1080 layer for an OBS browser source (`?preview=commit` draws the commit card for a screenshot) |
+| `GET /standby` | the centred card shown while the runtime restarts |
+| `GET /events` | SSE: `snapshot` 4×/s, plus `commitEvent`, `actionToast`, `macroGoal`, `danmaku` as they happen |
+| `GET /status` | read-only JSON: recent commits, module health and timing, token totals, active skill |
+| `POST /directive` | `{ "text": "…" }` — one human instruction for L2 |
 
 ---
 

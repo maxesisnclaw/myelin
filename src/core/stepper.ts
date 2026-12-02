@@ -1,9 +1,13 @@
 /**
  * Drives a `skills/<name>.js` generator: one `next()` per step, each under the sandbox budget,
  * with the 4 Hz guard reflex consulted *before* every syscall so a skill can never trade a life for a step.
+ *
+ * Two entry points, one implementation: `SkillStepper.execute()` runs a whole coroutine to completion,
+ * `SkillStepDriver` hands out one step at a time so the real-time loop can pace a skill at its own tick
+ * rate and check the guard between ticks.
  */
 import type { EnvironmentAdapter, SyscallResult } from "./adapter";
-import type { MindSandbox } from "./sandbox";
+import type { MindSandbox, SkillCursor } from "./sandbox";
 
 const DEFAULT_MAX_STEPS = 500;
 
@@ -37,12 +41,19 @@ export interface SkillRunResult {
   error?: string;
 }
 
+/** One advance of a coroutine, already parsed into the only four things a skill can do. */
+export type SkillStep =
+  | { kind: "toast"; toast: Toast }
+  | { kind: "syscall"; syscall: { name: string; params: Record<string, unknown> } }
+  | { kind: "done"; summary: string }
+  | { kind: "failed"; error: string };
+
 type SkillYield =
   | { kind: "syscall"; name: string; params?: Record<string, unknown> }
   | { kind: "toast"; text: string; toastKind?: string }
   | { kind: "done"; summary?: string };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -62,7 +73,7 @@ function asDone(value: unknown): { summary: string } | null {
   return { summary: typeof value.summary === "string" ? value.summary : "" };
 }
 
-function asGuard(value: unknown): GuardDecision | null {
+export function asGuard(value: unknown): GuardDecision | null {
   if (!isRecord(value)) return null;
   const decision: GuardDecision = {};
   if (value.interrupt === true) decision.interrupt = true;
@@ -76,6 +87,63 @@ function asGuard(value: unknown): GuardDecision | null {
     decision.action = null;
   }
   return decision;
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * One live coroutine. `next()` advances it exactly one `yield` and reports what that yield asked for;
+ * the caller owns the guard check and the syscall, so the same step can be replayed by a test.
+ */
+export class SkillStepDriver {
+  readonly name: string;
+  private readonly cursor: SkillCursor;
+  private closed = false;
+
+  constructor(sandbox: MindSandbox, name: string, params: Record<string, unknown>) {
+    this.name = name;
+    this.cursor = sandbox.createSkill(name, params);
+  }
+
+  get finished(): boolean {
+    return this.closed;
+  }
+
+  next(input: unknown): SkillStep {
+    if (this.closed) return { kind: "failed", error: `skill ${this.name} has already finished` };
+    let advance: { done: boolean; value: unknown };
+    try {
+      advance = this.cursor.advance(input);
+    } catch (error) {
+      this.dispose();
+      return { kind: "failed", error: describe(error) };
+    }
+    if (advance.done) {
+      const done = asDone(advance.value);
+      this.dispose();
+      return { kind: "done", summary: done?.summary ?? "" };
+    }
+    const yielded = advance.value;
+    const toast = asToast(yielded);
+    if (toast !== null) return { kind: "toast", toast };
+    const done = asDone(yielded);
+    if (done !== null) {
+      this.dispose();
+      return { kind: "done", summary: done.summary };
+    }
+    const syscall = asSyscall(yielded);
+    if (syscall !== null) return { kind: "syscall", syscall };
+    this.dispose();
+    return { kind: "failed", error: `unexpected yield: ${JSON.stringify(yielded)}` };
+  }
+
+  dispose(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.cursor.dispose();
+  }
 }
 
 export class SkillStepper {
@@ -94,7 +162,7 @@ export class SkillStepper {
     const maxSteps = overrides.maxSteps ?? this.options.maxSteps ?? DEFAULT_MAX_STEPS;
     const abortSignal = signal ?? new AbortController().signal;
     const toasts: Toast[] = [];
-    const cursor = sandbox.createSkill(skillName, params);
+    const driver = new SkillStepDriver(sandbox, skillName, params);
     let steps = 0;
     let input: unknown;
 
@@ -104,29 +172,16 @@ export class SkillStepper {
         if (steps >= maxSteps) {
           return { status: "limit", steps, toasts, error: `skill exceeded ${maxSteps} steps` };
         }
-        const advance = cursor.advance(input);
+        const step = driver.next(input);
         steps += 1;
 
-        if (advance.done) {
-          const done = asDone(advance.value);
-          return { status: "done", steps, toasts, summary: done?.summary ?? "" };
-        }
-
-        const yielded = advance.value as SkillYield;
-        const toast = asToast(yielded);
-        if (toast !== null) {
-          toasts.push(toast);
-          onToast?.(toast);
+        if (step.kind === "failed") return { status: "failed", steps, toasts, error: step.error };
+        if (step.kind === "done") return { status: "done", steps, toasts, summary: step.summary };
+        if (step.kind === "toast") {
+          toasts.push(step.toast);
+          onToast?.(step.toast);
           input = undefined;
           continue;
-        }
-
-        const done = asDone(yielded);
-        if (done !== null) return { status: "done", steps, toasts, summary: done.summary };
-
-        const syscall = asSyscall(yielded);
-        if (syscall === null) {
-          return { status: "failed", steps, toasts, error: `unexpected yield: ${JSON.stringify(yielded)}` };
         }
 
         const guard = asGuard(guardCheck());
@@ -136,16 +191,14 @@ export class SkillStepper {
 
         let result: SyscallResult;
         try {
-          result = await adapter.invoke(syscall.name, syscall.params, abortSignal);
+          result = await adapter.invoke(step.syscall.name, step.syscall.params, abortSignal);
         } catch (error) {
-          return { status: "failed", steps, toasts, error: error instanceof Error ? error.message : String(error) };
+          return { status: "failed", steps, toasts, error: describe(error) };
         }
         input = result;
       }
-    } catch (error) {
-      return { status: "failed", steps, toasts, error: error instanceof Error ? error.message : String(error) };
     } finally {
-      cursor.dispose();
+      driver.dispose();
     }
   }
 }

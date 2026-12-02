@@ -3,6 +3,9 @@
  * primitives. No tactics, no trimming, no opinions about the game live here — that is the soft layer's job.
  */
 import type { EnvironmentAdapter, RawSnapshot, SyscallResult, SyscallSpec } from "../../core/adapter";
+import { readFileSync } from "node:fs";
+import { attachLandmarks, extractLandmarks, parseObjectsLua, type Landmark } from "./pz-landmarks";
+import { PZ_WORLD_MANUAL } from "./pz-world-spec";
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -12,6 +15,14 @@ export interface PzAdapterOptions {
   timeoutMs?: number;
   navLeaseMs?: number;
   combatLeaseMs?: number;
+  /** Landmarks known ahead of time (tests, or a map loaded once at boot). */
+  landmarks?: readonly Landmark[];
+  /** Path to the map's `objects.lua`; read once on the first snapshot, never per tick. */
+  objectsLuaPath?: string;
+  /** How many nearby landmarks hang on `raw().data.landmarks`. */
+  landmarkLimit?: number;
+  /** Ignore landmarks farther than this many tiles. */
+  landmarkMaxDist?: number;
 }
 
 export class PzBridgeError extends Error {
@@ -180,15 +191,19 @@ export const PZ_SYSCALLS: readonly SyscallSpec[] = [
 export class PzAdapter implements EnvironmentAdapter {
   readonly name = "project-zomboid";
   readonly syscalls = PZ_SYSCALLS;
+  readonly manual = PZ_WORLD_MANUAL;
 
   private readonly baseUrl: string;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
   private readonly navLeaseMs: number;
   private readonly combatLeaseMs: number;
+  private readonly options: PzAdapterOptions;
+  private landmarks: Landmark[] | null = null;
   private stopped = false;
 
   constructor(options: PzAdapterOptions = {}) {
+    this.options = options;
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:18799").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 4000;
@@ -215,7 +230,30 @@ export class PzAdapter implements EnvironmentAdapter {
 
     const control = asRecord(data.control);
     const seq = typeof control.frame === "number" ? control.frame : 0;
-    return { t: Date.now(), seq, data };
+    return { t: Date.now(), seq, data: attachLandmarks(data, this.landmarkList(), {
+      limit: this.options.landmarkLimit ?? 6,
+      maxDist: this.options.landmarkMaxDist ?? 400,
+    }) };
+  }
+
+  /** The map's landmarks, read from `objects.lua` at most once. A missing or unreadable file is an empty list. */
+  private landmarkList(): Landmark[] {
+    if (this.landmarks !== null) return this.landmarks;
+    if (this.options.landmarks !== undefined) {
+      this.landmarks = [...this.options.landmarks];
+      return this.landmarks;
+    }
+    const path = this.options.objectsLuaPath;
+    if (path === undefined) {
+      this.landmarks = [];
+      return this.landmarks;
+    }
+    try {
+      this.landmarks = extractLandmarks(parseObjectsLua(readFileSync(path, "utf8")));
+    } catch (error) {
+      this.landmarks = [];
+    }
+    return this.landmarks;
   }
 
   async invoke(syscall: string, params: Record<string, unknown>, signal: AbortSignal): Promise<SyscallResult> {

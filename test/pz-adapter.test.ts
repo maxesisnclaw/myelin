@@ -39,8 +39,9 @@ describe("PzAdapter", () => {
     expect((snapshot.data.state as { name: string }).name).toBe("Tester");
     expect(snapshot.data.doors).toEqual({ ok: true, doors: [] });
     expect(Object.keys(snapshot.data).sort()).toEqual(
-      ["containers", "control", "doors", "fences", "inventory", "sectors", "state", "tick"].sort(),
+      ["containers", "control", "doors", "fences", "inventory", "landmarks", "sectors", "state", "tick"].sort(),
     );
+    expect(snapshot.data.landmarks).toEqual([]);
   });
 
   test("nav_goto becomes a navigate intent with the bridge's own lease", async () => {

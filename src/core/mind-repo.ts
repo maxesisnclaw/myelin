@@ -101,6 +101,7 @@ export class MindRepo {
   readonly dir: string;
   private readonly options: MindRepoOptions;
   private readonly branch: string;
+  private readonly commitListeners = new Set<(event: HudCommitEvent) => void>();
   private currentSandbox: MindSandbox | null = null;
 
   constructor(options: MindRepoOptions) {
@@ -117,6 +118,14 @@ export class MindRepo {
   open(): MindSandbox {
     const tree = this.readTree();
     return this.reload(tree.files);
+  }
+
+  /** Subscribe to every accepted commit (a proposal, a rollback). Returns the unsubscribe function. */
+  onCommit(listener: (event: HudCommitEvent) => void): () => void {
+    this.commitListeners.add(listener);
+    return () => {
+      this.commitListeners.delete(listener);
+    };
   }
 
   reload(files?: readonly MindFile[]): MindSandbox {
@@ -198,7 +207,7 @@ export class MindRepo {
       kind: existed ? "update" : "add",
       at: Date.now(),
     };
-    this.options.onCommit?.(event);
+    this.publish(event);
     return { sha, shortSha, message, files: event.files, kind: event.kind };
   }
 
@@ -248,7 +257,7 @@ export class MindRepo {
       kind: "revert",
       at: Date.now(),
     };
-    this.options.onCommit?.(event);
+    this.publish(event);
     return { sha, shortSha, message, files: event.files, kind: "revert" };
   }
 
@@ -288,6 +297,11 @@ export class MindRepo {
         `sandbox gate refused ${path}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  private publish(event: HudCommitEvent): void {
+    this.options.onCommit?.(event);
+    for (const listener of this.commitListeners) listener(event);
   }
 
   private readManifest(): MindManifest {

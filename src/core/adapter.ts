@@ -38,6 +38,11 @@ export interface HudCommitEvent {
 export interface EnvironmentAdapter {
   readonly name: string;
   readonly syscalls: readonly SyscallSpec[];
+  /**
+   * The environment's own primitive manual: what its raw state contains and what each atomic syscall does.
+   * It is spliced into the thinking layer's system prompt verbatim; it must describe mechanisms, never tactics.
+   */
+  readonly manual?: string;
   raw(): Promise<RawSnapshot>;
   invoke(syscall: string, params: Record<string, unknown>, signal: AbortSignal): Promise<SyscallResult>;
   /** Safe stop: leave the world in a resting state. Optional for environments with no motion. */
