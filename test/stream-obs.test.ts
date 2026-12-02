@@ -153,6 +153,15 @@ describe("the OBS controller", () => {
     controller.stop();
   });
 
+  test("a controller that has seen nothing does not touch the program scene", async () => {
+    const { controller, socket } = connected();
+    await waitFor(() => socket.last("GetCurrentProgramScene") !== undefined);
+    await new Promise<void>((done) => setTimeout(done, 20));
+    expect(socket.last("SetCurrentProgramScene")).toBeUndefined();
+    expect(controller.status().targetScene).toBe("PZ-Standby"); // what it would want, not what it did
+    controller.stop();
+  });
+
   test("points a browser source at a URL, refreshes it and takes a 1920×1080 frame", async () => {
     const { controller, socket } = connected();
     await waitFor(() => socket.last("GetCurrentProgramScene") !== undefined);

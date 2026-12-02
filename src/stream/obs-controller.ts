@@ -413,6 +413,9 @@ export class ObsController {
   /** Bring OBS to the wanted scene unless it is already there, in flight, or was just refused. */
   private apply(): void {
     if (!this.identified) return;
+    // a controller that has not been told anything about the world must not change the program:
+    // a second process (a probe, a screenshot) must never flip the live scene on its way in
+    if (this.input === null) return;
     const target = this.targetScene();
     if (this.current === target || this.inFlight.has(target)) return;
     if (this.failed !== null && this.failed.scene === target && this.now() - this.failed.at < this.retryAfterFailureMs) {
