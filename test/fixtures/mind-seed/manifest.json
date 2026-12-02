@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "modules": {
+    "lib/geo.js": {
+      "version": 1,
+      "revertCount": 0,
+      "summary": "pure geometry: distance, compass, retreat direction, weight ratio"
+    },
+    "perception/view.js": {
+      "version": 1,
+      "revertCount": 0,
+      "summary": "projection of raw state into summaryText + signals"
+    },
+    "reflex/guard.js": {
+      "version": 1,
+      "revertCount": 0,
+      "summary": "safety floor: interrupt, retreat from arm's length, treat bleeding when safe"
+    },
+    "reflex/tactics.js": {
+      "version": 1,
+      "revertCount": 0,
+      "summary": "local fight or open the distance"
+    },
+    "reflex/motion.js": {
+      "version": 1,
+      "revertCount": 0,
+      "summary": "walk around what blocks the way"
+    },
+    "reflex/idle.js": {
+      "version": 1,
+      "revertCount": 0,
+      "summary": "hold position when nothing needs doing"
+    },
+    "skills/loot_matching.js": {
+      "version": 1,
+      "revertCount": 0,
+      "summary": "coroutine template: search containers, take matching items"
+    },
+    "skills/treat_wounds.js": {
+      "version": 1,
+      "revertCount": 0,
+      "summary": "coroutine template: bandage every untreated wound"
+    }
+  }
+}

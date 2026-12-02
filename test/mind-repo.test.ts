@@ -4,7 +4,9 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve, basename } from "node:path";
 import { MindRepo, MindRepoError } from "../src/core/mind-repo";
 
-const seedDirectory = resolve(import.meta.dir, "../../myelin-pz-mind");
+// The seed is pinned here, not read from `../../myelin-pz-mind`: the live mind is written by the running agent,
+// so a test that read it would fail the moment the agent learned its next skill.
+const seedDirectory = resolve(import.meta.dir, "fixtures/mind-seed");
 const workRoot = join(import.meta.dir, ".tmp");
 
 function git(cwd: string, args: string[]): string {
