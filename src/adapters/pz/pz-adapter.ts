@@ -15,6 +15,10 @@ export interface PzAdapterOptions {
   timeoutMs?: number;
   navLeaseMs?: number;
   combatLeaseMs?: number;
+  /** How often a long-running intent is re-sent so its bridge-side lease never lapses. */
+  renewMs?: number;
+  /** How often `/ctl/state` is read while waiting for an intent to finish. */
+  pollMs?: number;
   /** Landmarks known ahead of time (tests, or a map loaded once at boot). */
   landmarks?: readonly Landmark[];
   /** Path to the map's `objects.lua`; read once on the first snapshot, never per tick. */
@@ -58,6 +62,33 @@ const NAV_PARAM_KEYS = [
   "bleedGuard",
 ] as const;
 
+/** Release reasons that mean the order did get done; every other reason is reported as a failure. */
+const INTENT_DONE_REASONS: ReadonlySet<string> = new Set([
+  "nav_arrived",
+  "peeled",
+  "fuse_cleared",
+  "calm",
+  "arrived",
+  "done",
+]);
+
+/** A sleep that gives up as soon as the caller aborts, so a release is never held up by a poll interval. */
+function waitFor(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, Math.max(0, ms));
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -88,10 +119,11 @@ function requireString(params: Record<string, unknown>, key: string): string {
   return value;
 }
 
-const spec = (name: string, description: string, paramsSchema: Record<string, unknown>): SyscallSpec => ({
+const spec = (name: string, description: string, paramsSchema: Record<string, unknown>, longRunning = false): SyscallSpec => ({
   name,
   description,
   paramsSchema,
+  ...(longRunning ? { longRunning: true } : {}),
 });
 
 const pointSchema = {
@@ -105,13 +137,13 @@ const pointSchema = {
 };
 
 export const PZ_SYSCALLS: readonly SyscallSpec[] = [
-  spec("nav_goto", "Navigate to a tile, through doors and stairs where the navigator allows.", { ...pointSchema }),
+  spec("nav_goto", "Navigate to a tile, through doors and stairs where the navigator allows.", { ...pointSchema }, true),
   spec("nav_head", "Walk in a compass direction for a distance.", {
     type: "object",
     properties: { dir: { type: "string" }, dist: { type: "number" } },
     required: ["dir", "dist"],
-  }),
-  spec("nav_approach", "Approach an object or container and stop at arm's length.", pointSchema),
+  }, true),
+  spec("nav_approach", "Approach an object or container and stop at arm's length.", pointSchema, true),
   spec("nav_room", "Navigate to a named or defined room.", {
     type: "object",
     properties: {
@@ -120,11 +152,11 @@ export const PZ_SYSCALLS: readonly SyscallSpec[] = [
       buildingDefId: { type: "number" },
       z: { type: "number" },
     },
-  }),
+  }, true),
   spec("nav_enter", "Enter a building by definition id or by a tile inside it.", {
     type: "object",
     properties: { buildingDefId: { type: "number" }, x: { type: "number" }, y: { type: "number" } },
-  }),
+  }, true),
   spec("combat_stance", "Hold a combat stance such as clear_pocket, peel_retreat or hold_doorway.", {
     type: "object",
     properties: {
@@ -133,7 +165,7 @@ export const PZ_SYSCALLS: readonly SyscallSpec[] = [
       params: { type: "object" },
     },
     required: ["stance"],
-  }),
+  }, true),
   spec("door_toggle", "Open, close, lock or unlock a door or window by object key.", {
     type: "object",
     properties: {
@@ -198,9 +230,13 @@ export class PzAdapter implements EnvironmentAdapter {
   private readonly timeoutMs: number;
   private readonly navLeaseMs: number;
   private readonly combatLeaseMs: number;
+  private readonly renewMs: number;
+  private readonly pollMs: number;
   private readonly options: PzAdapterOptions;
   private landmarks: Landmark[] | null = null;
   private stopped = false;
+  /** A release already on its way: a new order must not overtake it, or the bridge would drop the new order. */
+  private pendingRelease: Promise<void> | null = null;
 
   constructor(options: PzAdapterOptions = {}) {
     this.options = options;
@@ -208,7 +244,9 @@ export class PzAdapter implements EnvironmentAdapter {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 4000;
     this.navLeaseMs = options.navLeaseMs ?? 12000;
-    this.combatLeaseMs = options.combatLeaseMs ?? 400;
+    this.combatLeaseMs = options.combatLeaseMs ?? 12000;
+    this.renewMs = options.renewMs ?? 4000;
+    this.pollMs = options.pollMs ?? 250;
   }
 
   async raw(): Promise<RawSnapshot> {
@@ -265,19 +303,164 @@ export class PzAdapter implements EnvironmentAdapter {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
 
+    // An ongoing primitive keeps acting for seconds. By default the call waits for it (renewing the
+    // bridge-side lease while it lives); `{ wait: false }` only hands the order over. A release that an
+    // earlier order sent on its way goes first, so it cannot cancel this one at the bridge.
+    if (plan.path === "/ctl/intent") {
+      const pending = this.pendingRelease;
+      if (pending !== null) await pending;
+      if (signal.aborted) return { ok: false, error: "aborted" };
+    }
+    if (plan.path === "/ctl/intent" && params.wait !== false) return this.runIntent(plan, signal);
+
     try {
-      const response = await this.request("POST", plan.path, plan.body, signal);
-      if (response.status < 200 || response.status >= 300) {
-        const detail = typeof response.body.error === "string" ? response.body.error : JSON.stringify(response.body).slice(0, 300);
-        return { ok: false, error: `HTTP ${response.status}: ${detail}`, data: response.body };
-      }
-      if (response.body.ok === false) {
-        const detail = typeof response.body.error === "string" ? response.body.error : "bridge refused the call";
-        return { ok: false, error: detail, data: response.body };
-      }
-      return { ok: true, data: response.body };
+      return this.translate(await this.request("POST", plan.path, plan.body, signal));
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /** The bridge's answer, as a syscall result: a refusal is reported, never thrown. */
+  private translate(response: BridgeResponse): SyscallResult {
+    if (response.status < 200 || response.status >= 300) {
+      const detail = typeof response.body.error === "string" ? response.body.error : JSON.stringify(response.body).slice(0, 300);
+      return { ok: false, error: `HTTP ${response.status}: ${detail}`, data: response.body };
+    }
+    if (response.body.ok === false) {
+      const detail = typeof response.body.error === "string" ? response.body.error : "bridge refused the call";
+      return { ok: false, error: detail, data: response.body };
+    }
+    return { ok: true, data: response.body };
+  }
+
+  /**
+   * One sustained intent from start to release: send it with a lease, re-send the same body before the
+   * lease lapses, watch `/ctl/state` until the body is free again, and read why it was released. An abort
+   * releases the body immediately and answers `aborted` instead of leaving the character walking.
+   */
+  private async runIntent(
+    plan: { path: string; body: Record<string, unknown> },
+    signal: AbortSignal,
+  ): Promise<SyscallResult> {
+    if (signal.aborted) return { ok: false, error: "aborted" };
+    const reasonOf = (): string =>
+      typeof signal.reason === "string" && signal.reason.length > 0 ? signal.reason : "aborted";
+    let released: Promise<void> | null = null;
+    const release = (reason: string): Promise<void> => {
+      if (released === null) released = this.releaseIntent(reason);
+      return released;
+    };
+    const onAbort = (): void => {
+      void release(reasonOf());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      let accepted: BridgeResponse;
+      try {
+        accepted = await this.request("POST", plan.path, plan.body, signal);
+      } catch (error) {
+        if (signal.aborted) {
+          await release(reasonOf());
+          return { ok: false, error: "aborted" };
+        }
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      const initial = this.translate(accepted);
+      if (initial.ok !== true) return initial;
+      if (accepted.body.accepted === false) {
+        const note =
+          typeof accepted.body.note === "string" && accepted.body.note.length > 0
+            ? accepted.body.note
+            : "the bridge did not take the order";
+        return { ok: false, error: note, data: accepted.body };
+      }
+
+      let seq = typeof accepted.body.seq === "number" ? accepted.body.seq : null;
+      let renewAt = Date.now() + this.renewMs;
+      let pollFailures = 0;
+
+      for (;;) {
+        await waitFor(this.pollMs, signal);
+        if (signal.aborted) {
+          await release(reasonOf());
+          return { ok: false, error: "aborted" };
+        }
+
+        if (Date.now() >= renewAt) {
+          renewAt = Date.now() + this.renewMs;
+          try {
+            const renewed = await this.request("POST", plan.path, plan.body, signal);
+            if (renewed.status >= 200 && renewed.status < 300 && renewed.body.ok !== false && typeof renewed.body.seq === "number") {
+              seq = renewed.body.seq;
+            }
+          } catch (error) {
+            if (signal.aborted) {
+              await release(reasonOf());
+              return { ok: false, error: "aborted" };
+            }
+            // one lost renewal is not a lost order: the next one repeats the same body
+          }
+        }
+
+        let state: BridgeResponse;
+        try {
+          state = await this.request("GET", "/ctl/state", undefined, signal);
+        } catch (error) {
+          if (signal.aborted) {
+            await release(reasonOf());
+            return { ok: false, error: "aborted" };
+          }
+          pollFailures += 1;
+          if (pollFailures >= 3) return { ok: false, error: error instanceof Error ? error.message : String(error) };
+          continue;
+        }
+        if (state.status < 200 || state.status >= 300 || state.body.ok === false) {
+          pollFailures += 1;
+          if (pollFailures >= 3) return { ok: false, error: `/ctl/state answered HTTP ${state.status}` };
+          continue;
+        }
+        pollFailures = 0;
+
+        const intent = state.body.intent === null || state.body.intent === undefined ? null : asRecord(state.body.intent);
+        const stateSeq = typeof state.body.seq === "number" ? state.body.seq : null;
+        const intentSeq = intent === null ? null : typeof intent.seq === "number" ? intent.seq : null;
+        // an order of our own: the body still holds it, or an echo of an older seq that is already ours
+        const ours = intent !== null && (intentSeq === null || seq === null || intentSeq <= seq);
+        if (ours) continue;
+
+        const releaseInfo = asRecord(state.body.lastRelease);
+        const reason =
+          typeof releaseInfo.reason === "string" && releaseInfo.reason.length > 0
+            ? releaseInfo.reason
+            : intent === null
+              ? ""
+              : "superseded";
+        const data = { reason, seq: stateSeq };
+        if (INTENT_DONE_REASONS.has(reason)) return { ok: true, data };
+        return { ok: false, error: reason === "" ? "intent_lost" : reason, data };
+      }
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /** Let go of the body right away. A release that cannot be sent is not a failed call. */
+  private releaseIntent(reason: string): Promise<void> {
+    if (this.pendingRelease !== null) return this.pendingRelease;
+    const pending = this.sendRelease(reason);
+    this.pendingRelease = pending;
+    void pending.finally(() => {
+      if (this.pendingRelease === pending) this.pendingRelease = null;
+    });
+    return pending;
+  }
+
+  private async sendRelease(reason: string): Promise<void> {
+    try {
+      await this.request("POST", "/ctl/release", { reason }, new AbortController().signal);
+    } catch (error) {
+      // the bridge is gone or the release raced a natural finish; nothing else to do
     }
   }
 

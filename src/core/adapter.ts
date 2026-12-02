@@ -23,6 +23,11 @@ export interface SyscallSpec {
   name: string;
   description: string;
   paramsSchema: Record<string, unknown>;
+  /**
+   * The call keeps acting for seconds (walking, holding a stance). The runtime starts it without awaiting
+   * and keeps the 4 Hz guard alive; the caller is woken when it ends or is preempted.
+   */
+  longRunning?: boolean;
 }
 
 /** A commit in the soft-layer repository, shaped for a heads-up display. */

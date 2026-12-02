@@ -145,6 +145,22 @@ interface Action {
   params: Record<string, unknown>;
 }
 
+/**
+ * One sustained syscall running under the loop. It is started, never awaited: every tick still reads the
+ * world and runs `guard.js`, and only when it is over does the coroutine (or L2) hear about it.
+ */
+interface InFlightSyscall {
+  kind: "skill" | "call" | "reflex";
+  name: string;
+  params: Record<string, unknown>;
+  /** The guard reason that started it, when it is the guard's own escape: the same threat does not cut it short. */
+  trigger?: string;
+  controller: AbortController;
+  finished: boolean;
+  result: SyscallStatus | null;
+  startedAt: number;
+}
+
 const REFLEX_ORDER = ["guard", "tactics", "motion", "idle"] as const;
 const SLOT_PERCEPTION = "perception/view.js";
 
@@ -222,6 +238,7 @@ export class RuntimeLoop {
 
   private skill: { driver: SkillStepDriver; name: string; steps: number; since: number } | null = null;
   private pendingInput: unknown = null;
+  private inFlight: InFlightSyscall | null = null;
 
   private generation: GenerationCycle | null = null;
   private lastDead = false;
@@ -319,6 +336,7 @@ export class RuntimeLoop {
       this.timer = null;
     }
     this.running = false;
+    this.abortInFlight("runtime stopped");
     this.skill?.driver.dispose();
     this.skill = null;
     this.abort.abort("runtime stopped");
@@ -356,6 +374,7 @@ export class RuntimeLoop {
       if (this.generation !== null && observation !== null) this.generation.observe(observation);
       const dead = this.generation?.dead === true;
       if (dead && this.skill !== null) {
+        this.abortInFlight("the generation ended");
         this.skill.driver.dispose();
         this.skill = null;
         this.pendingInput = null;
@@ -363,8 +382,11 @@ export class RuntimeLoop {
       }
 
       if (!dead) {
+        this.consumeFinishedSyscall();
         if (this.skill !== null) {
           await this.advanceSkill();
+        } else if (this.inFlight !== null) {
+          await this.guardWhileBodyBusy();
         } else {
           await this.runReflexChain();
         }
@@ -462,6 +484,7 @@ export class RuntimeLoop {
       this.skill.driver.dispose();
       this.skill = null;
     }
+    this.abortInFlight("a new skill took the body");
     const sandbox = this.ensureSandbox();
     const meta = sandbox.skillMeta(name);
     const driver = new SkillStepDriver(sandbox, name, params);
@@ -471,24 +494,127 @@ export class RuntimeLoop {
     return { ok: true, status: "started", skill: name, meta };
   }
 
+  /**
+   * The foreground's `call_syscall`. A primitive that keeps acting (walking, holding a stance) is started
+   * under the 4 Hz loop and answers `started` at once; everything else answers with its result now.
+   */
+  async startSyscall(
+    name: string,
+    params: Record<string, unknown>,
+  ): Promise<SyscallStatus | { status: "started"; syscall: { name: string; params: Record<string, unknown> } }> {
+    if (this.isLongRunning(name)) {
+      if (this.skill !== null) {
+        this.skill.driver.dispose();
+        this.skill = null;
+        this.pendingInput = null;
+        this.emit({ type: "activeSkill", skill: null });
+      }
+      this.abortInFlight("a new call took the body");
+      this.lastAction = `${name} ${JSON.stringify(params)}`;
+      this.beginSyscall("call", name, params);
+      return { status: "started", syscall: { name, params } };
+    }
+    const result = await this.runSlot(`syscall:${name}`, () =>
+      this.options.adapter.invoke(name, params, this.abort.signal), false, this.options.adapterTimeoutMs ?? 8000);
+    return result ?? { ok: false, error: "the action did not go through" };
+  }
+
+  private isLongRunning(name: string): boolean {
+    return this.options.adapter.syscalls.find((spec) => spec.name === name)?.longRunning === true;
+  }
+
+  /** Start a sustained syscall and return at once. The guard keeps running over it on every tick. */
+  private beginSyscall(kind: InFlightSyscall["kind"], name: string, params: Record<string, unknown>, trigger?: string): void {
+    const controller = new AbortController();
+    const inFlight: InFlightSyscall = {
+      kind,
+      name,
+      params: { ...params },
+      ...(trigger === undefined ? {} : { trigger }),
+      controller,
+      finished: false,
+      result: null,
+      startedAt: this.clock(),
+    };
+    // no wall-clock ceiling here: a sustained action lasts as long as the world says, and the
+    // adapter's own request timeouts still bound every HTTP step inside it.
+    this.inFlight = inFlight;
+    void this.options.adapter
+      .invoke(name, params, controller.signal)
+      .then((result) => {
+        inFlight.result = result;
+      })
+      .catch((error: unknown) => {
+        inFlight.result = { ok: false, error: describe(error) };
+      })
+      .finally(() => {
+        inFlight.finished = true;
+      });
+  }
+
+  /** Drop a running action: the adapter sees the abort and lets go of the body immediately. */
+  private abortInFlight(_reason: string): void {
+    const inFlight = this.inFlight;
+    if (inFlight === null) return;
+    this.inFlight = null;
+    if (!inFlight.controller.signal.aborted) inFlight.controller.abort("preempted");
+  }
+
+  /** A sustained syscall that is over: feed the coroutine, or wake L2 with the outcome. */
+  private consumeFinishedSyscall(): void {
+    const inFlight = this.inFlight;
+    if (inFlight === null || !inFlight.finished) return;
+    this.inFlight = null;
+    const result: SyscallStatus = inFlight.result ?? { ok: false, error: "the action did not go through" };
+    this.noteSyscallHealth(inFlight, result);
+    if (inFlight.kind === "skill") {
+      this.pendingInput = result;
+      return;
+    }
+    this.lastAction = `${inFlight.name} ${JSON.stringify(inFlight.params)}`;
+    if (result.ok) this.autoToast(inFlight.name, inFlight.params, result);
+    if (inFlight.kind === "call") {
+      const outcome = result.ok ? "做完了" : `没做成：${result.error ?? "原因不明"}`;
+      this.wakeL2(`刚才那个动作 ${inFlight.name} ${outcome}。看看现场，决定下一步。`);
+    }
+  }
+
+  private noteSyscallHealth(inFlight: InFlightSyscall, result: SyscallStatus): void {
+    const health = this.healthOf(`syscall:${inFlight.name}`);
+    const elapsed = this.clock() - inFlight.startedAt;
+    if (result.ok) {
+      health.lastMs = Math.round(elapsed * 100) / 100;
+      health.consecutiveFaults = 0;
+      health.healthy = true;
+      health.lastError = null;
+      return;
+    }
+    this.noteFault(`syscall:${inFlight.name}`, new Error(result.error ?? "the action did not go through"), elapsed, false);
+  }
+
   private async advanceSkill(): Promise<void> {
     const session = this.skill;
     if (session === null) return;
     const raw = this.lastRaw;
 
+    // the guard gets its veto on every tick, including over a syscall that is still running
     const guard = raw === null ? null : await this.runSlot("reflex/guard.js", () =>
       this.ensureSandbox().runReflex("guard", this.view, raw.data, this.memory));
     const decision = asGuard(guard);
     if (decision?.interrupt === true) {
+      this.abortInFlight("guard preempted the skill");
       session.driver.dispose();
       this.skill = null;
       this.pendingInput = null;
       this.emit({ type: "activeSkill", skill: null });
-      if (decision.action != null) await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} });
+      if (decision.action != null) await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} }, decision.reason);
       this.pushToast(`打断：${decision.reason ?? "有更要紧的事"}`, "warn");
       this.wakeL2(`刚打断了一个技能（${decision.reason ?? "被安全护栏抢占"}），接手处理。`);
       return;
     }
+
+    // a sustained syscall is still under way: this tick already did its guard check, nothing else
+    if (this.inFlight !== null) return;
 
     const step = session.driver.next(this.pendingInput);
     this.pendingInput = null;
@@ -513,11 +639,27 @@ export class RuntimeLoop {
       return;
     }
 
-    const result = await this.runSlot(`syscall:${step.syscall.name}`, () =>
-      this.options.adapter.invoke(step.syscall.name, step.syscall.params, this.abort.signal), false, this.options.adapterTimeoutMs ?? 8000);
-    this.pendingInput = result ?? { ok: false, error: "the action did not go through" };
+    // hand the syscall to the world without awaiting it; the next ticks keep guarding it
     this.lastAction = `${step.syscall.name} ${JSON.stringify(step.syscall.params)}`;
-    if (result !== null && result.ok) this.autoToast(step.syscall.name, step.syscall.params, result);
+    this.beginSyscall("skill", step.syscall.name, step.syscall.params);
+  }
+
+  /** The body is busy with a sustained action that no coroutine owns: the guard still rules every tick. */
+  private async guardWhileBodyBusy(): Promise<void> {
+    const raw = this.lastRaw;
+    if (raw === null) return;
+    const guard = await this.runSlot("reflex/guard.js", () =>
+      this.ensureSandbox().runReflex("guard", this.view, raw.data, this.memory));
+    const decision = asGuard(guard);
+    if (decision?.interrupt !== true) return;
+    // the guard's own escape is already running: the same threat does not cut it short
+    if (this.inFlight !== null && decision.reason !== undefined && this.inFlight.trigger === decision.reason) return;
+    this.abortInFlight("guard preempted a sustained call");
+    if (decision.action != null) {
+      await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} }, decision.reason);
+    }
+    this.pushToast(`打断：${decision.reason ?? "有更要紧的事"}`, "warn");
+    this.wakeL2(`刚打断了一个正在进行的长动作（${decision.reason ?? "被安全护栏抢占"}），接手处理。`);
   }
 
   private async runReflexChain(): Promise<void> {
@@ -532,7 +674,7 @@ export class RuntimeLoop {
       if (decision === null) continue;
       const action = asAction(decision);
       if (action !== null) {
-        await this.dispatch(action);
+        await this.dispatch(action, slot === "guard" && typeof decision.reason === "string" ? decision.reason : undefined);
         return;
       }
       if (decision.interrupt === true && typeof decision.reason === "string") {
@@ -542,13 +684,17 @@ export class RuntimeLoop {
     }
   }
 
-  private async dispatch(action: Action): Promise<SyscallStatus | null> {
+  private async dispatch(action: Action, trigger?: string): Promise<SyscallStatus | null> {
     const key = `${action.name} ${JSON.stringify(action.params)}`;
     const now = this.clock();
     const inertia = this.options.actionInertiaMs ?? 2000;
     if (this.lastDispatch !== null && this.lastDispatch.key === key && now - this.lastDispatch.at < inertia) return null;
     this.lastDispatch = { key, at: now };
     this.lastAction = `${action.name} ${JSON.stringify(action.params)}`;
+    if (this.isLongRunning(action.name)) {
+      this.beginSyscall("reflex", action.name, action.params, trigger);
+      return null;
+    }
     const result = await this.runSlot(`syscall:${action.name}`, () =>
       this.options.adapter.invoke(action.name, action.params, this.abort.signal), false, this.options.adapterTimeoutMs ?? 8000);
     if (result !== null && result.ok) this.autoToast(action.name, action.params, result);
@@ -568,6 +714,7 @@ export class RuntimeLoop {
     this.memory = {};
     this.danmaku = null;
     this.lastDispatch = null;
+    this.abortInFlight("a new generation took the body");
     if (this.skill !== null) {
       this.skill.driver.dispose();
       this.skill = null;
@@ -597,10 +744,16 @@ export class RuntimeLoop {
     ].join("\n");
     this.thinking = true;
     try {
-      return await brain.runOnce({ trigger, situation: this.situationText() }, this.abort.signal);
+      // the cross-generation review is the one foreground turn that may still write a module itself
+      return await brain.runOnce({ trigger, situation: this.situationText() }, this.abort.signal, { allowDirectPropose: true });
     } finally {
       this.thinking = false;
     }
+  }
+
+  /** The compact view a background task gets: enough to see the world, nothing of the game history. */
+  situationSnapshot(): string {
+    return this.situationText();
   }
 
   /** The character card: whose life this is, which day and hour, and where it stands. */

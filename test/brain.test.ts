@@ -127,7 +127,16 @@ describe("Brain", () => {
     expect(result.toolCalls).toBe(2);
     expect(result.rounds).toBe(1);
     expect(mock.seen).toHaveLength(2);
-    expect(mock.seen[0]?.tools).toEqual(["inspect_raw", "read_mind", "propose_module", "revert_module", "run_skill", "call_syscall", "set_focus"]);
+    expect(mock.seen[0]?.tools).toEqual([
+      "inspect_raw",
+      "read_mind",
+      "spawn_mind_task",
+      "mind_task_status",
+      "revert_module",
+      "run_skill",
+      "call_syscall",
+      "set_focus",
+    ]);
     expect(mock.seen[1]?.messages.filter((message) => message.role === "tool").map((message) => message.tool_call_id)).toEqual(["c1", "c2"]);
     const inspected = mock.seen[1]?.messages.find((message) => message.tool_call_id === "c1");
     expect(inspected?.content).toContain("31");

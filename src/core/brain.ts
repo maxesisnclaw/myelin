@@ -7,7 +7,7 @@
  * tied to a vendor. `fetchImpl` is injectable: the tests drive the whole loop offline with no network.
  */
 import type { RawSnapshot } from "./adapter";
-import { BRAIN_TOOLS, executeBrainTool, type BrainToolDeps, type BrainToolSpec } from "./brain-tools";
+import { brainToolsFor, executeBrainTool, type BrainToolDeps, type BrainToolSpec } from "./brain-tools";
 
 export type BrainFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -70,6 +70,11 @@ export interface BrainOptions {
   /** How many of the newest messages survive a compaction untouched. */
   keepMessages?: number;
   maxToolRounds?: number;
+  /**
+   * Only a cross-generation review turn (or an offline test) writes modules synchronously. The foreground
+   * L2 hands every code goal to the background engineer instead; a turn can override this flag.
+   */
+  allowDirectPropose?: boolean;
   clock?: () => number;
 }
 
@@ -97,7 +102,7 @@ export class BrainError extends Error {
 
 const DEFAULT_COMPACT_TOKENS = 90000;
 const DEFAULT_KEEP_MESSAGES = 10;
-const DEFAULT_MAX_TOOL_ROUNDS = 8;
+const DEFAULT_MAX_TOOL_ROUNDS = 4;
 
 export const SET_FOCUS_TOOL: BrainToolSpec = {
   name: "set_focus",
@@ -152,12 +157,18 @@ export function buildSystemPrompt(manual: string): string {
     "",
     "## 工具怎么用",
     "",
-    "- 摘要永远可能漏东西。要看清原始数据，用 `inspect_raw` 按路径下钻（例如 `state.injuries`、`inventory.items[0..5]`），",
-    "  它读的是没有裁剪过的原始状态，数组可以写区间。",
-    "- 改代码用 `propose_module`：给出完整文件内容。它会跑静态门禁、全量加载冒烟和一次真实 git 提交；",
-    "  失败会原样告诉你原因，成功的提交会立刻出现在直播画面上。回滚一个文件用 `revert_module`，只动那一个文件。",
-    "- 想立刻做一个动作，用 `call_syscall`；想把一串动作交给协程慢慢跑，用 `run_skill`。",
-    "  新建的协程技能提交后立刻可以运行。",
+    "- **分工先说清**：急事直接用 `call_syscall` 做完；写新技能、改 perception/reflex、修视图这类代码活，",
+    "  一律用 `spawn_mind_task` 派给后台工程师，它瞬间返回，你同一回合继续用 `run_skill` 或 `call_syscall` 让角色动起来，",
+    "  别站在原地看别人写代码。",
+    "- 摘要永远可能漏东西。要做单次轻查，用 `inspect_raw` 按路径下钻（例如 `state.injuries`、`inventory.items[0..5]`），",
+    "  它读的是没有裁剪过的原始状态，数组可以写区间；查一眼就去做决定，不要连着查十次。",
+    "- `spawn_mind_task` 的参数：`goal`（一段话说清要改什么、要达到什么效果）、`files`（可选，相关模块路径）、",
+    "  `note`（可选，补充线索）。后台工程师手上有 `inspect_raw`、`read_mind`、`propose_module`、`revert_module`；",
+    "  它通过门禁的提交会照常出现在直播画面上，结束时会自动来叫你。",
+    "- `mind_task_status` 看后台队列：谁在跑、谁在等、最近的结果。",
+    "- `revert_module` 回滚一个文件，只动那一个文件。",
+    "- 想立刻做一个动作，用 `call_syscall`；持续移动/战斗类原语会立刻返回 `started`，角色边走边受 4Hz 护栏保护，",
+    "  走完或被打断会叫你。想把一串动作交给协程慢慢跑，用 `run_skill`；新建的协程技能提交后立刻可以运行。",
     "- 用 `set_focus` 维护当前主线目标：`title` 是观众在画面右上角看到的那一句话，`note` 是补充；",
     "  `danmaku_reply` 用来回最近一条弹幕（`user` / `question` 从弹幕块里抄，`reply` 一句话，60 字以内）。",
     "",
@@ -194,7 +205,7 @@ interface StreamChunk {
   usage?: Record<string, unknown> | null;
 }
 
-interface StreamResult {
+export interface StreamResult {
   content: string;
   toolCalls: ToolCall[];
 }
@@ -242,8 +253,13 @@ export class Brain {
   }
 
   /** One L2 turn: send the situation, run every tool the model asks for, stop when it writes prose. */
-  async runOnce(input: BrainTurnInput, signal?: AbortSignal): Promise<BrainTurnResult> {
+  async runOnce(
+    input: BrainTurnInput,
+    signal?: AbortSignal,
+    overrides: { allowDirectPropose?: boolean } = {},
+  ): Promise<BrainTurnResult> {
     const turnSignal = signal ?? new AbortController().signal;
+    const allowDirectPropose = overrides.allowDirectPropose ?? this.options.allowDirectPropose ?? false;
     this.history.push({ role: "user", content: `${input.trigger}\n\n[现场] ${input.situation}`.trim() });
 
     let rounds = 0;
@@ -254,7 +270,7 @@ export class Brain {
       if (turnSignal.aborted) return { content, toolCalls, rounds, usage: this.tokens, aborted: true };
       this.compactIfNeeded();
 
-      const streamed = await this.chat(turnSignal);
+      const streamed = await this.chat(turnSignal, allowDirectPropose);
       const assistant: ChatMessage = { role: "assistant", content: streamed.content.length > 0 ? streamed.content : null };
       if (streamed.toolCalls.length > 0) assistant.tool_calls = streamed.toolCalls;
       this.history.push(assistant);
@@ -271,7 +287,7 @@ export class Brain {
       toolCalls += streamed.toolCalls.length;
       for (const call of streamed.toolCalls) {
         if (turnSignal.aborted) return { content, toolCalls, rounds, usage: this.tokens, aborted: true };
-        await this.runTool(call, turnSignal);
+        await this.runTool(call, turnSignal, allowDirectPropose);
       }
 
       rounds += 1;
@@ -299,11 +315,11 @@ export class Brain {
     return this.runOnce({ trigger: `观众发来一条指令：${text.trim()}`, situation }, signal);
   }
 
-  private toolSpecs(): BrainToolSpec[] {
-    return [...BRAIN_TOOLS, SET_FOCUS_TOOL];
+  private toolSpecs(allowDirectPropose: boolean): BrainToolSpec[] {
+    return [...brainToolsFor(allowDirectPropose), SET_FOCUS_TOOL];
   }
 
-  private async runTool(call: ToolCall, signal: AbortSignal): Promise<void> {
+  private async runTool(call: ToolCall, signal: AbortSignal, allowDirectPropose: boolean): Promise<void> {
     let args: Record<string, unknown> = {};
     if (call.function.arguments.trim().length > 0) {
       try {
@@ -326,7 +342,7 @@ export class Brain {
     if (call.function.name === "set_focus") {
       result = this.applyFocus(args);
     } else {
-      result = await executeBrainTool(call.function.name, args, { ...this.options.tools, signal });
+      result = await executeBrainTool(call.function.name, args, { ...this.options.tools, signal, allowDirectPropose });
     }
     const ok = asRecord(result)?.ok !== false;
     this.emit({ type: "tool", name: call.function.name, ok });
@@ -366,7 +382,7 @@ export class Brain {
     return question;
   }
 
-  private async chat(signal: AbortSignal): Promise<StreamResult> {
+  private async chat(signal: AbortSignal, allowDirectPropose: boolean): Promise<StreamResult> {
     const config = this.options.llm;
     const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
     const headers: Record<string, string> = {
@@ -379,7 +395,7 @@ export class Brain {
     const body: Record<string, unknown> = {
       model: config.model,
       messages: this.history,
-      tools: this.toolSpecs().map((tool) => ({
+      tools: this.toolSpecs(allowDirectPropose).map((tool) => ({
         type: "function",
         function: { name: tool.name, description: tool.description, parameters: tool.parameters },
       })),
@@ -489,7 +505,7 @@ function readUsageFrom(chunk: StreamChunk): Record<string, unknown> | null {
   return asRecord(chunk.usage);
 }
 
-async function readCompletion(
+export async function readCompletion(
   response: Response,
   onDelta: (text: string) => void,
   onUsage: (usage: Record<string, unknown>) => void,

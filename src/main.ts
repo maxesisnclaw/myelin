@@ -13,6 +13,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { PzAdapter } from "./adapters/pz/pz-adapter";
 import { Brain, type LlmConfig } from "./core/brain";
+import { describeMindTaskResult, MindTaskRunner } from "./core/mind-task";
 import { MindRepo } from "./core/mind-repo";
 import { RuntimeLoop } from "./core/runtime-loop";
 import { HudServer } from "./hud/server";
@@ -172,6 +173,7 @@ export interface Wiring {
   mind: MindRepo;
   runtime: RuntimeLoop;
   brain: Brain;
+  mindTasks: MindTaskRunner;
   hud: HudServer;
   generation: GenerationCycle;
   obs: ObsController;
@@ -230,6 +232,33 @@ export function wire(config: MyelinConfig): Wiring {
     onEvent: () => undefined,
   });
 
+  const mindTasks = new MindTaskRunner({
+    mind,
+    llm: config.llm,
+    manual: adapter.manual ?? "",
+    situation: () => runtime.situationSnapshot(),
+    latestRaw: () => runtime.latest,
+    onUsage: (usage) => {
+      tokens.record(config.llm.model, usage);
+      logger.log("mind_task_call", { usage });
+    },
+    onComplete: (result) => {
+      logger.log("mind_task_done", {
+        id: result.id,
+        status: result.status,
+        goals: result.goal,
+        commits: result.commits.map((commit) => commit.sha.slice(0, 7)),
+        summary: result.summary,
+        error: result.error ?? null,
+      });
+      runtime.wakeL2(describeMindTaskResult(result));
+    },
+    onEvent: (event) => {
+      const task = event.task;
+      logger.log("mind_task_event", { kind: event.type, id: task.id, goal: "goal" in task ? task.goal : "" });
+    },
+  });
+
   const brain = new Brain({
     llm: config.llm,
     manual: adapter.manual ?? "",
@@ -238,6 +267,8 @@ export function wire(config: MyelinConfig): Wiring {
       mind,
       latestRaw: () => runtime.latest,
       runSkill: async (skill, params) => runtime.startSkill(skill, params),
+      callSyscall: (name, params) => runtime.startSyscall(name, params),
+      mindTasks: { spawn: (input) => mindTasks.spawn(input), status: () => mindTasks.status() },
     },
   });
   runtime.attachBrain(brain);
@@ -350,6 +381,7 @@ export function wire(config: MyelinConfig): Wiring {
         },
         cost24h: tokens.window(),
         maintainerPing: ping.status(),
+        mindTasks: mindTasks.status(),
       };
     },
   });
@@ -360,6 +392,7 @@ export function wire(config: MyelinConfig): Wiring {
     mind,
     runtime,
     brain,
+    mindTasks,
     hud,
     generation,
     obs,

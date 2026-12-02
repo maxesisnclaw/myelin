@@ -83,6 +83,42 @@ export const VITAL_LABELS = {
   zombieKills: "击杀",
 };
 
+/** The four 0–1 vitals, under either the adapter's keys or the audience's labels. */
+export const PERCENT_VITALS = new Set(["endurance", "fatigue", "hunger", "thirst", "体力", "疲劳", "饥饿", "口渴"]);
+
+/** `0.29` becomes `29%`; any other value stays exactly what the soft layer reported. */
+export function vitalValue(key, value) {
+  const number = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+  if (PERCENT_VITALS.has(key) && Number.isFinite(number) && number >= 0 && number <= 1) {
+    return `${Math.round(number * 100)}%`;
+  }
+  return String(value);
+}
+
+/** Common room names the game reports in English, in the audience's words. */
+export const ROOM_LABELS = {
+  laundry: "洗衣房",
+  kitchen: "厨房",
+  livingroom: "客厅",
+  bedroom: "卧室",
+  bathroom: "浴室",
+  hall: "走廊",
+  garage: "车库",
+  storage: "储藏室",
+  office: "办公室",
+  closet: "衣帽间",
+  diningroom: "餐厅",
+  outside: "室外",
+};
+
+/** `laundry` → `洗衣房`; anything already in Chinese (or unknown) is left alone. */
+export function roomLabel(name) {
+  const raw = text(name);
+  if (raw === "") return "";
+  const key = raw.toLowerCase().replace(/[\s_-]+/g, "");
+  return ROOM_LABELS[key] ?? raw;
+}
+
 /** The vitals line: the soft layer's own key/value pairs, in its own order, labelled for the audience. */
 export function vitalRows(snapshot) {
   const vitals = snapshot && typeof snapshot.vitals === "object" && snapshot.vitals !== null ? snapshot.vitals : {};
@@ -90,7 +126,9 @@ export function vitalRows(snapshot) {
   for (const key of Object.keys(vitals)) {
     const value = vitals[key];
     if (value === null || value === undefined || value === "") continue;
-    rows.push({ key: VITAL_LABELS[key] ?? key, value: String(value) });
+    // a nested signal is not a vital: it never belongs on one line, and never as `[object Object]`
+    if (typeof value === "object") continue;
+    rows.push({ key: VITAL_LABELS[key] ?? key, value: vitalValue(key, value) });
   }
   return rows;
 }
@@ -105,7 +143,7 @@ export function characterCard(snapshot) {
     line: `第 ${Number(generation) || 1} 代 · ${MODEL_NAME}`,
     day: Number(who.day) || 0,
     clock: text(who.clock),
-    location: text(who.location),
+    location: roomLabel(who.location),
   };
 }
 

@@ -252,7 +252,7 @@ describe("overlay page: the rest of the frame", () => {
   test("the panel says the adapter's vitals in Chinese, and keeps unknown keys as they are", () => {
     const { doc, nodes } = fakeDoc(OVERLAY_IDS);
     overlay.render(doc, snapshot({ vitals: { health: 100, endurance: 0.7, hunger: 0.2, custom: "x" } }), NOW);
-    expect(nodes.get("ov-vitals")?.textContent).toBe("生命100体力0.7饥饿0.2customx");
+    expect(nodes.get("ov-vitals")?.textContent).toBe("生命100体力70%饥饿20%customx");
   });
 
   test("the AI panel's top bar is the real 24 h spend and the three token kinds", () => {

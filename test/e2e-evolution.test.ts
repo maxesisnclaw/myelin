@@ -368,6 +368,9 @@ function build(world: World, adapter: MockAdapter, llm: ScriptedLlm, options: { 
   const brain = new Brain({
     llm: { baseUrl: "http://mock.local/v1", model: "mock-model" },
     manual: adapter.manual,
+    // these scenes exercise the synchronous write path itself, which only a review turn (or this test) gets
+    allowDirectPropose: true,
+    maxToolRounds: 8,
     tools: {
       adapter,
       mind,

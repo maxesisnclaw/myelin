@@ -48,7 +48,7 @@ describe("PzAdapter", () => {
     const calls: RecordedCall[] = [];
     const adapter = new PzAdapter({ fetchImpl: bridge({ "/ctl/intent": { ok: true, accepted: true } }, calls) });
 
-    const result = await adapter.invoke("nav_goto", { x: 10, y: 20, run: true }, new AbortController().signal);
+    const result = await adapter.invoke("nav_goto", { x: 10, y: 20, run: true, wait: false }, new AbortController().signal);
 
     expect(result.ok).toBe(true);
     expect(calls[0]?.url.endsWith("/ctl/intent")).toBe(true);

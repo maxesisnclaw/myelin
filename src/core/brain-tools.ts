@@ -1,7 +1,11 @@
 /**
  * The tool surface L2 (the writing model) is given. Each tool is a plain JSON-schema function call, so
- * any model loop can drive it: look at raw state, read its own mind, propose a module, roll one back,
- * run a skill, or speak to the environment directly.
+ * any model loop can drive it: look at raw state, read its own mind, dispatch a background coding task,
+ * roll one module back, run a skill, or speak to the environment directly.
+ *
+ * Writing modules is deliberately not part of the foreground: `spawn_mind_task` hands the goal to the
+ * background engineer and returns at once, so the character keeps moving. Only a review turn (or an
+ * offline test that asks for it) gets the synchronous `propose_module` back.
  */
 import type { EnvironmentAdapter, RawSnapshot } from "./adapter";
 import { inspectRaw } from "./inspect-raw";
@@ -13,11 +17,22 @@ export interface BrainToolSpec {
   parameters: Record<string, unknown>;
 }
 
+/** The background runner as the foreground sees it: dispatch a goal, look at the queue. */
+export interface MindTaskToolPort {
+  spawn(input: { goal: string; files?: string[]; note?: string }): unknown;
+  status(): unknown;
+}
+
 export interface BrainToolDeps {
   adapter: EnvironmentAdapter;
   mind: MindRepo;
   latestRaw: () => RawSnapshot | null;
   runSkill: (skill: string, params: Record<string, unknown>) => Promise<unknown>;
+  /** The runtime's own dispatch: instant primitives run here, long ones are started and watched by the 4 Hz loop. */
+  callSyscall?: (name: string, params: Record<string, unknown>) => Promise<unknown>;
+  mindTasks?: MindTaskToolPort;
+  /** True only for a cross-generation review turn or an offline test; the foreground never writes code itself. */
+  allowDirectPropose?: boolean;
   signal?: AbortSignal;
 }
 
@@ -28,10 +43,25 @@ const objectSchema = (description: string): Record<string, unknown> => ({
   additionalProperties: true,
 });
 
+const PROPOSE_TOOL: BrainToolSpec = {
+  name: "propose_module",
+  description: "Write or replace one module under lib/, perception/, reflex/ or skills/. Runs every gate, then commits and hot-swaps.",
+  parameters: {
+    type: "object",
+    properties: {
+      path: stringSchema("module path, e.g. skills/loot_matching.js"),
+      code: stringSchema("the full module source"),
+      commit_message: stringSchema("git commit subject"),
+      reason: stringSchema("why this change exists, stored in the manifest"),
+    },
+    required: ["path", "code", "commit_message", "reason"],
+  },
+};
+
 export const BRAIN_TOOLS: readonly BrainToolSpec[] = [
   {
     name: "inspect_raw",
-    description: "Drill into the raw state by dot path and array index, e.g. body.injuries, inventory.items[0..5].",
+    description: "One quick drill into the raw state by dot path and array index, e.g. body.injuries, inventory.items[0..5].",
     parameters: {
       type: "object",
       properties: { path: stringSchema("dot path with optional [index] or [from..to] segments; empty for top-level keys") },
@@ -47,18 +77,27 @@ export const BRAIN_TOOLS: readonly BrainToolSpec[] = [
     },
   },
   {
-    name: "propose_module",
-    description: "Write or replace one module under lib/, perception/, reflex/ or skills/. Runs every gate, then commits and hot-swaps.",
+    name: "spawn_mind_task",
+    description:
+      "Hand a coding goal to the background engineer and return at once: it writes or fixes modules while the character keeps acting. One job at a time, three may wait.",
     parameters: {
       type: "object",
       properties: {
-        path: stringSchema("module path, e.g. skills/loot_matching.js"),
-        code: stringSchema("the full module source"),
-        commit_message: stringSchema("git commit subject"),
-        reason: stringSchema("why this change exists, stored in the manifest"),
+        goal: stringSchema("what to change and what effect it must have, in one or two sentences"),
+        files: {
+          type: "array",
+          description: "optional related module paths, e.g. [\"perception/view.js\"]",
+          items: { type: "string" },
+        },
+        note: stringSchema("optional extra evidence or a constraint worth knowing"),
       },
-      required: ["path", "code", "commit_message", "reason"],
+      required: ["goal"],
     },
+  },
+  {
+    name: "mind_task_status",
+    description: "Read the background coding queue: what is running, what is waiting, and the recent results.",
+    parameters: { type: "object", properties: {} },
   },
   {
     name: "revert_module",
@@ -86,7 +125,8 @@ export const BRAIN_TOOLS: readonly BrainToolSpec[] = [
   },
   {
     name: "call_syscall",
-    description: "Call one atomic environment primitive directly, for exploration or a one-off action.",
+    description:
+      "Call one atomic environment primitive directly. Ongoing primitives (walking, stance) answer `started` at once and are watched by the 4 Hz guard; they wake you when they end or are cut short.",
     parameters: {
       type: "object",
       properties: {
@@ -97,6 +137,12 @@ export const BRAIN_TOOLS: readonly BrainToolSpec[] = [
     },
   },
 ];
+
+/** The foreground surface; `propose_module` is only spliced in for a review turn or an offline test. */
+export function brainToolsFor(allowDirectPropose: boolean): BrainToolSpec[] {
+  if (!allowDirectPropose) return [...BRAIN_TOOLS];
+  return [...BRAIN_TOOLS.slice(0, 2), PROPOSE_TOOL, ...BRAIN_TOOLS.slice(2)];
+}
 
 function requireString(args: Record<string, unknown>, key: string): string {
   const value = args[key];
@@ -113,6 +159,16 @@ function optionalRecord(args: Record<string, unknown>, key: string): Record<stri
     throw new Error(`tool argument "${key}" must be an object`);
   }
   return value as Record<string, unknown>;
+}
+
+function optionalStringList(args: Record<string, unknown>, key: string): string[] | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error(`tool argument "${key}" must be an array of strings`);
+  return value
+    .filter((entry): entry is string => typeof entry === "string")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
 }
 
 export async function executeBrainTool(
@@ -133,6 +189,12 @@ export async function executeBrainTool(
         return { ok: true, ...deps.mind.inspectPath(requireString(args, "path")) };
       }
       case "propose_module": {
+        if (deps.allowDirectPropose !== true) {
+          return {
+            ok: false,
+            error: "前台不直接写模块：用 spawn_mind_task 把目标派给后台工程师，自己继续让角色行动。",
+          };
+        }
         const result = deps.mind.proposeChange({
           path: requireString(args, "path"),
           code: requireString(args, "code"),
@@ -140,6 +202,18 @@ export async function executeBrainTool(
           reason: requireString(args, "reason"),
         });
         return { ok: true, ...result };
+      }
+      case "spawn_mind_task": {
+        if (deps.mindTasks === undefined) return { ok: false, error: "后台编码队列还没有接上" };
+        return deps.mindTasks.spawn({
+          goal: requireString(args, "goal"),
+          files: optionalStringList(args, "files"),
+          note: typeof args.note === "string" && args.note.trim() !== "" ? args.note.trim() : undefined,
+        });
+      }
+      case "mind_task_status": {
+        if (deps.mindTasks === undefined) return { ok: false, error: "后台编码队列还没有接上" };
+        return { ok: true, ...(deps.mindTasks.status() as Record<string, unknown>) };
       }
       case "revert_module": {
         const result = deps.mind.revertFile(requireString(args, "path"), requireString(args, "reason"));
@@ -149,8 +223,11 @@ export async function executeBrainTool(
         return await deps.runSkill(requireString(args, "skill"), optionalRecord(args, "params"));
       }
       case "call_syscall": {
+        const syscall = requireString(args, "name");
+        const params = optionalRecord(args, "params");
+        if (deps.callSyscall !== undefined) return await deps.callSyscall(syscall, params);
         const signal = deps.signal ?? new AbortController().signal;
-        return await deps.adapter.invoke(requireString(args, "name"), optionalRecord(args, "params"), signal);
+        return await deps.adapter.invoke(syscall, params, signal);
       }
       default:
         return { ok: false, error: `unknown tool: ${name}` };
