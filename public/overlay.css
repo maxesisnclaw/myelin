@@ -129,8 +129,13 @@ body {
 }
 
 .topbar .macro-inline .macro-d {
-  flex: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
   margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
   font-size: 0.9rem;
   color: var(--ink-dim);
   white-space: nowrap;

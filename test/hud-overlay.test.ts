@@ -343,6 +343,13 @@ describe("HUD server", () => {
     expect(second).toContain("event: commitEvent");
     expect(second).toContain(MESSAGE);
 
+    // a snapshot event carries the snapshot itself (the overlay draws `e.data` as one), never the envelope
+    source.emit({ type: "snapshot", snapshot: { ...(source.state as unknown as Record<string, unknown>), tick: 99 } as unknown as RuntimeSnapshot });
+    const third = decoder.decode((await reader.read()).value);
+    const payload = JSON.parse(/data: (.+)/.exec(third)![1]!);
+    expect(payload.tick).toBe(99);
+    expect(payload.type).toBeUndefined();
+
     await reader.cancel();
   });
 });

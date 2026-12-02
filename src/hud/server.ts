@@ -178,7 +178,10 @@ export class HudServer {
             closed = true;
           }
         };
-        const unsubscribe = runtime.subscribe((event: RuntimeEvent) => send(event.type, event));
+        const unsubscribe = runtime.subscribe((event: RuntimeEvent) =>
+          // a snapshot event carries the snapshot itself, like the first one; everything else carries its event
+          send(event.type, event.type === "snapshot" ? event.snapshot : event),
+        );
         const heartbeat = setInterval(() => {
           if (closed) return;
           try {
