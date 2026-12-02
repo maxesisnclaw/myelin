@@ -242,7 +242,12 @@ export function wire(config: MyelinConfig): Wiring {
   });
   runtime.attachBrain(brain);
   brain.subscribe((event) => {
-    if (event.type === "usageDelta") tokens.record(config.llm.model, event.usage);
+    if (event.type === "usageDelta") {
+      tokens.record(config.llm.model, event.usage);
+      logger.log("l2_call", { usage: event.usage, cost24h: tokens.window().text });
+    }
+    if (event.type === "tool") logger.log("l2_tool", { name: event.name, ok: event.ok });
+    if (event.type === "error") logger.log("l2_error", { error: event.error });
   });
 
   const generation = new GenerationCycle({
