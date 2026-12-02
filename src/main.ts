@@ -451,7 +451,7 @@ async function run(): Promise<void> {
           gameState: health.gameState,
         });
         const stream = await obs.getStreamStatus();
-        if (stream.ok) livehime.noteOutput(stream.active === true);
+        if (stream.ok) livehime.noteOutput(stream.active === true, stream.timecode ?? null);
         await generation.tick();
       } catch (error) {
         logger.log("health_poll_failed", { error: error instanceof Error ? error.message : String(error) });

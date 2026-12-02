@@ -640,6 +640,8 @@ export interface LivehimeLinkOptions {
   now?: () => number;
   /** How often a dropped push is retried while the stream is wanted. */
   recoverMs?: number;
+  /** An active output whose OBS clock has not moved for this long is restarted. */
+  stallMs?: number;
 }
 
 /**
@@ -656,6 +658,11 @@ export class LivehimeLink {
   private wanted = false;
   /** What OBS itself last reported (`outputActive`), so a push started outside this process is still visible. */
   private outputActive: boolean | null = null;
+  /** OBS's own stream clock: if it stops moving while the output says active, the push is a zombie. */
+  private lastTimecode: string | null = null;
+  private lastTimecodeAt = 0;
+  /** An active output whose clock has not moved for this long is restarted. */
+  private readonly stallMs: number;
   private lastActionAt = 0;
   private lastAction: string | null = null;
   private busy = false;
@@ -667,6 +674,7 @@ export class LivehimeLink {
     this.log = options.log ?? (() => undefined);
     this.now = options.now ?? (() => Date.now());
     this.recoverMs = options.recoverMs ?? 15_000;
+    this.stallMs = options.stallMs ?? 30_000;
     this.ipc.onStopRequested((addr) => {
       if (this.granted === null || this.granted.server !== addr.server || this.granted.key !== addr.key) {
         this.log("livehime_stop_ignored", { server: addr.server });
@@ -676,6 +684,7 @@ export class LivehimeLink {
       void this.output.stopStream().then((reply) => {
         if (reply.ok) {
           this.granted = null;
+          this.outputActive = false;
           this.lastAction = "host_stopped";
           this.log("livehime_stop_applied", { server: addr.server });
         } else {
@@ -705,14 +714,20 @@ export class LivehimeLink {
   }
 
   /** What OBS reported about the output (called by the daemon's one-second health poll). */
-  noteOutput(active: boolean): void {
+  noteOutput(active: boolean, timecode?: string | null): void {
     this.outputActive = active;
+    const clock = timecode ?? null;
+    if (clock === null) return;
+    if (clock !== this.lastTimecode) {
+      this.lastTimecode = clock;
+      this.lastTimecodeAt = this.now();
+    }
   }
 
   start(): void {
     if (this.timer !== null) return;
     this.timer = setInterval(() => {
-      void this.recover();
+      void this.healthCheck();
     }, 5_000);
   }
 
@@ -769,20 +784,40 @@ export class LivehimeLink {
     const reply = await this.output.stopStream();
     if (reply.ok) {
       this.granted = null;
+      this.outputActive = false;
       this.lastAction = "stopped";
       this.lastActionAt = this.now();
     }
     return { ok: reply.ok, message: reply.comment };
   }
 
-  /** Called on a timer: a push that died while still wanted is put back up, at most once per recover window. */
-  private async recover(): Promise<void> {
+  /**
+   * Called on a timer: a push that died while still wanted is put back up, at most once per recover window.
+   * A push that reports active but whose clock has not moved is a zombie (the relay is gone): stop it first,
+   * otherwise `StartStream` would be refused as already active.
+   */
+  async healthCheck(): Promise<void> {
     if (!this.wanted || this.busy) return;
     if (this.now() - this.lastActionAt < this.recoverMs) return;
     const status = this.ipc.status();
     if (!status.connected || !this.output.status().connected) return;
     const stream = await this.output.getStreamStatus();
-    if (!stream.ok || stream.active === true) return;
+    if (!stream.ok) return;
+    if (stream.active === true) {
+      const stalled = this.lastTimecodeAt > 0 && this.now() - this.lastTimecodeAt > this.stallMs;
+      if (!stalled) return;
+      this.log("stream_stalled", { timecode: stream.timecode ?? null });
+      const stopped = await this.output.stopStream();
+      if (!stopped.ok) {
+        this.log("stream_stop_refused", { code: stopped.code, comment: stopped.comment });
+        return;
+      }
+      this.outputActive = false;
+      this.granted = null;
+      this.lastTimecode = null;
+      this.lastTimecodeAt = this.now();
+      this.lastActionAt = 0;
+    }
     this.lastActionAt = this.now();
     this.lastAction = "recovering";
     this.log("stream_recovering", {});
