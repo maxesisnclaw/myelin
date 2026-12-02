@@ -103,6 +103,22 @@ function pick(source: Record<string, unknown>, keys: readonly string[]): Record<
   return picked;
 }
 
+const COMPASS_ZH: Record<string, string> = {
+  北: "N",
+  东北: "NE",
+  东: "E",
+  东南: "SE",
+  南: "S",
+  西南: "SW",
+  西: "W",
+  西北: "NW",
+};
+
+function normalizeCompassDir(raw: string): string {
+  const trimmed = raw.trim();
+  return COMPASS_ZH[trimmed] ?? trimmed.toUpperCase();
+}
+
 function requireNumber(params: Record<string, unknown>, key: string): number {
   const value = params[key];
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -530,7 +546,7 @@ export class PzAdapter implements EnvironmentAdapter {
         }, params);
       case "nav_head":
         return this.navOrder("head", {
-          dir: requireString(params, "dir"),
+          dir: normalizeCompassDir(requireString(params, "dir")),
           dist: requireNumber(params, "dist"),
         }, params);
       case "nav_approach":
@@ -549,17 +565,23 @@ export class PzAdapter implements EnvironmentAdapter {
             : { buildingDefId: requireNumber(params, "buildingDefId") },
           params,
         );
-      case "combat_stance":
+      case "combat_stance": {
+        const combatParams = asRecord(params.params);
+        const normalizedParams =
+          combatParams && typeof combatParams.dir === "string"
+            ? { ...combatParams, dir: normalizeCompassDir(combatParams.dir) }
+            : combatParams;
         return {
           path: "/ctl/intent",
           body: {
             kind: "combat",
             stance: requireString(params, "stance"),
             anchor: asRecord(params.anchor),
-            params: asRecord(params.params),
+            params: normalizedParams,
             ttlMs: typeof params.ttlMs === "number" ? params.ttlMs : this.combatLeaseMs,
           },
         };
+      }
       case "door_toggle":
         return { path: "/action/door_toggle", body: params };
       case "climb_window":

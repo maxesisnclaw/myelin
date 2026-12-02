@@ -93,4 +93,15 @@ describe("PzAdapter", () => {
     expect(result.ok).toBe(false);
     expect(result.error).toContain("unknown syscall");
   });
+
+  test("nav_head and combat_stance normalize Chinese compass names to bridge compass letters", async () => {
+    const calls: RecordedCall[] = [];
+    const adapter = new PzAdapter({
+      fetchImpl: bridge({ "/ctl/intent": { ok: true, adopted: true } }, calls),
+    });
+    await adapter.invoke("nav_head", { dir: "东北", dist: 16, wait: false }, new AbortController().signal);
+    await adapter.invoke("combat_stance", { stance: "peel_retreat", params: { dir: "西南" }, wait: false }, new AbortController().signal);
+    expect((calls[0]?.body as { anchor?: { dir?: string } })?.anchor?.dir).toBe("NE");
+    expect((calls[1]?.body as { params?: { dir?: string } })?.params?.dir).toBe("SW");
+  });
 });

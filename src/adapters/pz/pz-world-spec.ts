@@ -31,7 +31,7 @@ export const PZ_WORLD_MANUAL = `《PZ 原语手册》
 
 - nav_goto{ x, y, z? }：走到一个格子。可选 params：run、allowWindow、allowHop、clearance、
   timeoutMs、arrivalRadius、threatGuard、bleedGuard。
-- nav_head{ dir, dist }：朝一个方位走一段。方位是 东 / 东南 / 南 / 西南 / 西 / 西北 / 北 / 东北。
+- nav_head{ dir, dist }：朝一个方位走一段。dir 是 8 向罗盘字母：N / NE / E / SE / S / SW / W / NW（也兼容中文 东/东南/南/西南/西/西北/北/东北）。
 - nav_approach{ x, y, z? }：走到一个物体或容器旁边，停在伸手可及的距离。
 - nav_room{ roomName | roomDefId, buildingDefId?, z? }：走到一个有名字的房间。
 - nav_enter{ buildingDefId | (x, y) }：进一栋建筑。
