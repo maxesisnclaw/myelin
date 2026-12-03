@@ -284,7 +284,7 @@ describe("Route A mode (MYELIN_ALLOW_CODE_EVOLUTION=false)", () => {
   });
 
   test("loadConfig & wire respect MYELIN_ALLOW_CODE_EVOLUTION=false and omit MindTaskRunner", () => {
-    const defaultCfg = loadConfig({});
+    const defaultCfg = loadConfig({ MYELIN_ALLOW_CODE_EVOLUTION: "" });
     expect(defaultCfg.allowCodeEvolution).toBe(true);
 
     const dir = freshSeedGitDir();

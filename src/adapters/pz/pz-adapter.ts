@@ -19,6 +19,8 @@ export interface PzAdapterOptions {
   renewMs?: number;
   /** How often `/ctl/state` is read while waiting for an intent to finish. */
   pollMs?: number;
+  /** How long `clear_pocket` must stay idle with an empty pocket before releasing as `calm`. */
+  clearPocketCalmMs?: number;
   /** Landmarks known ahead of time (tests, or a map loaded once at boot). */
   landmarks?: readonly Landmark[];
   /** Path to the map's `objects.lua`; read once on the first snapshot, never per tick. */
@@ -321,6 +323,7 @@ export class PzAdapter implements EnvironmentAdapter {
   private readonly combatLeaseMs: number;
   private readonly renewMs: number;
   private readonly pollMs: number;
+  private readonly clearPocketCalmMs: number;
   private readonly options: PzAdapterOptions;
   private landmarks: Landmark[] | null = null;
   private stopped = false;
@@ -336,6 +339,7 @@ export class PzAdapter implements EnvironmentAdapter {
     this.combatLeaseMs = options.combatLeaseMs ?? 12000;
     this.renewMs = options.renewMs ?? 4000;
     this.pollMs = options.pollMs ?? 250;
+    this.clearPocketCalmMs = options.clearPocketCalmMs ?? 1500;
   }
 
   async raw(): Promise<RawSnapshot> {
@@ -468,6 +472,8 @@ export class PzAdapter implements EnvironmentAdapter {
       let seq = typeof accepted.body.seq === "number" ? accepted.body.seq : null;
       let renewAt = Date.now() + this.renewMs;
       let pollFailures = 0;
+      const isClearPocket = plan.body.kind === "combat" && plan.body.stance === "clear_pocket";
+      let clearPocketCalmSince: number | null = null;
 
       for (;;) {
         await waitFor(this.pollMs, signal);
@@ -516,7 +522,25 @@ export class PzAdapter implements EnvironmentAdapter {
         const intentSeq = intent === null ? null : typeof intent.seq === "number" ? intent.seq : null;
         // an order of our own: the body still holds it, or an echo of an older seq that is already ours
         const ours = intent !== null && (intentSeq === null || seq === null || intentSeq <= seq);
-        if (ours) continue;
+        if (ours) {
+          if (isClearPocket) {
+            const combat = asRecord(state.body.combat);
+            // Combat.java only enters phase="idle" when !engaged (no target within engageRange/prone range),
+            // even if pocket.standing > 0 for an out-of-range zombie between 9..15 tiles.
+            const idle = combat.phaseName === "idle" && combat.fused !== true;
+            if (idle) {
+              const now = Date.now();
+              if (clearPocketCalmSince === null) clearPocketCalmSince = now;
+              if (now - clearPocketCalmSince >= this.clearPocketCalmMs) {
+                await release("calm");
+                return { ok: true, data: { reason: "calm", seq: stateSeq } };
+              }
+            } else {
+              clearPocketCalmSince = null;
+            }
+          }
+          continue;
+        }
 
         const releaseInfo = asRecord(state.body.lastRelease);
         const reason =

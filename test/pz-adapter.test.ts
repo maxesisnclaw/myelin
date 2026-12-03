@@ -144,3 +144,50 @@ test("nav_head forwards onThreat and maxDetours to /ctl/intent", async () => {
   expect(seen[0]?.body?.params?.onThreat).toBe("fight_single");
   expect(seen[0]?.body?.params?.maxDetours).toBe(4);
 });
+
+test("clear_pocket releases as calm instead of renewing forever once the pocket is empty and idle", async () => {
+  let polls = 0;
+  const releasedReasons: string[] = [];
+  const adapter = new PzAdapter({
+    baseUrl: "http://bridge.test",
+    pollMs: 10,
+    renewMs: 5000,
+    clearPocketCalmMs: 30,
+    fetchImpl: async (url, init) => {
+      const p = new URL(String(url)).pathname;
+      if (p === "/ctl/intent") {
+        return new Response(JSON.stringify({ ok: true, accepted: true, seq: 7 }), { status: 200 });
+      }
+      if (p === "/ctl/release") {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (typeof body.reason === "string") releasedReasons.push(body.reason);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (p === "/ctl/state") {
+        polls += 1;
+        const fighting = polls <= 2;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            seq: 100 + polls,
+            intent: { seq: 7, kind: "combat", stance: "clear_pocket" },
+            combat: { stance: "clear_pocket", phaseName: fighting ? "engage" : "idle", fused: false },
+            pocket: { standing: 1, prone: 0, nearestStanding: fighting ? 2.5 : 12.2 },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    },
+  });
+
+  const res = await adapter.invoke(
+    "combat_stance",
+    { stance: "clear_pocket", params: { maxEngaged: 1, staminaFloor: 0.3 } },
+    new AbortController().signal,
+  );
+  expect(res.ok).toBe(true);
+  expect((res.data as { reason?: string })?.reason).toBe("calm");
+  expect(releasedReasons).toEqual(["calm"]);
+  expect(polls).toBeGreaterThanOrEqual(3);
+});
