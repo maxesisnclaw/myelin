@@ -465,6 +465,11 @@ export class RuntimeLoop {
     const brain = this.brain;
     if (brain === null) return null;
     this.queuedWake = null;
+    if (this.brainPending !== null) {
+      brain.abortCurrent();
+      await this.whenBrainIdle();
+    }
+    this.queuedWake = null;
     this.thinking = true;
     try {
       return await brain.directive(text, this.situationText(), this.abort.signal);
@@ -774,6 +779,7 @@ export class RuntimeLoop {
     this.memory = {};
     this.danmaku = null;
     this.lastDispatch = null;
+    this.queuedWake = null;
     this.flight.clear();
     this.abortInFlight("a new generation took the body");
     if (this.skill !== null) {
@@ -781,6 +787,11 @@ export class RuntimeLoop {
       this.skill = null;
     }
     this.pendingInput = null;
+    if (this.brain !== null && this.brainPending !== null) {
+      this.brain.abortCurrent();
+      await this.whenBrainIdle();
+    }
+    this.queuedWake = null;
     this.brain?.resetHistory();
     this.emit({ type: "activeSkill", skill: null });
     const generation = this.generation?.view().generation ?? 0;
@@ -792,6 +803,13 @@ export class RuntimeLoop {
   async reviewGeneration(packet: GenerationReview): Promise<BrainTurnResult | null> {
     const brain = this.brain;
     if (brain === null) return null;
+    // Cancel any in-flight regular turn so pi-agent-core never rejects the review with "already processing a prompt".
+    this.queuedWake = null;
+    if (this.brainPending !== null) {
+      brain.abortCurrent();
+      await this.whenBrainIdle();
+    }
+    this.queuedWake = null;
     const modules = this.mind.listFiles().join("、");
     const flightLog = this.flight.snapshot(30_000, this.clock());
     const note = this.brain?.note.read() ?? { revision: 0, content: "" };

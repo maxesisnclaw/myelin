@@ -451,10 +451,18 @@ export class MindSandbox {
       .filter((file) => moduleKindOf(file.path.replace(/\\/g, "/")) === "lib")
       .sort((left, right) => left.path.localeCompare(right.path));
     for (const file of libFiles) {
+      const normalizedPath = file.path.replace(/\\/g, "/");
+      const moduleName = normalizedPath.slice("lib/".length, -".js".length);
       const exported = this.load(file, "lib");
       this.globals.__lastExports = exported;
+      this.globals.__libName = moduleName;
       this.runScript("globalThis.__merge(globalThis.__lib, globalThis.__lastExports)", this.budgetMs, `${file.path}#merge`);
-      this.modules.set(file.path.replace(/\\/g, "/"), exported);
+      this.runScript(
+        "if (!(globalThis.__libName in globalThis.__lib)) { globalThis.__lib[globalThis.__libName] = Object.freeze(globalThis.__lastExports); }",
+        this.budgetMs,
+        `${file.path}#namespace`,
+      );
+      this.modules.set(normalizedPath, exported);
     }
     this.runScript("Object.freeze(globalThis.__lib)", this.budgetMs, "freeze-lib");
 

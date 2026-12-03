@@ -358,6 +358,11 @@ export class Brain {
     await this.handoverRunner.whenSettled();
   }
 
+  /** Abort any in-flight model/tool turn cleanly (used before a death review, directive, or generation reset). */
+  abortCurrent(): void {
+    this.agent.abort();
+  }
+
   subscribe(listener: (event: BrainEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {

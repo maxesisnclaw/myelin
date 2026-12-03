@@ -322,4 +322,54 @@ describe("RuntimeLoop fault toast hygiene & L2 self-repair wake", () => {
     await loop.whenBrainIdle();
     expect(wakes.some((w) => w.includes("reflex/motion.js") && w.includes("boom_motion"))).toBe(true);
   });
+
+  test("reviewGeneration cleanly aborts an in-flight wakeL2 turn instead of colliding with pi-agent-core", async () => {
+    const { repo } = freshMindRepo();
+    let now = 3_000_000;
+    let calls = 0;
+    const adapter: EnvironmentAdapter = {
+      name: "stub",
+      manual: "stub",
+      syscalls: [],
+      async raw(): Promise<RawSnapshot> {
+        return { t: now, seq: 1, data: { state: { health: 50, nearestZombies: [] } } };
+      },
+      async invoke(): Promise<SyscallResult> {
+        return { ok: true };
+      },
+    };
+
+    const brain = new Brain({
+      llm: { baseUrl: "http://mock.local/v1", model: "mock", apiKey: "k" },
+      manual: "stub",
+      tools: { adapter, mind: repo, latestRaw: () => ({ t: now, seq: 1, data: {} }), runSkill: async () => ({ ok: true }) },
+      fetchImpl: async (_url, init) => {
+        calls += 1;
+        if (calls === 1) {
+          // Hang until aborted by reviewGeneration
+          await new Promise<void>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          });
+        }
+        return jsonResp({ choices: [{ message: { content: "复盘完成。" } }] });
+      },
+    });
+
+    const loop = new RuntimeLoop({ adapter, mind: repo, repoDisplay: "test/repo", clock: () => now, brainIntervalMs: 0 });
+    loop.attachBrain(brain);
+    loop.wakeL2("常规巡检");
+    await Bun.sleep(25);
+
+    const review = await loop.reviewGeneration({
+      generation: 40,
+      cause: "被咬伤（感染）",
+      aliveMs: 180_000,
+      gameDays: 1,
+      zombieKills: 0,
+      telemetry: "t=-1s health=10",
+    });
+    expect(review?.aborted).toBe(false);
+    expect(review?.content).toBe("复盘完成。");
+    expect(calls).toBe(2);
+  });
 });

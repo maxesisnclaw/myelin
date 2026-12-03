@@ -130,4 +130,16 @@ describe("loadMindSandbox", () => {
     const sandbox = loadMindSandbox([caller]);
     expect(() => sandbox.runPerception({})).toThrow(SandboxError);
   });
+
+  test("lib exports are accessible both flat (lib.fn) and by module namespace (lib.name.fn)", () => {
+    const sandbox = loadMindSandbox([
+      { path: "lib/flee.js", code: "export function pickDir() { return 'NW'; }\n" },
+      {
+        path: "perception/view.js",
+        code: "export function project(raw) { return { flat: lib.pickDir(), ns: lib.flee.pickDir() }; }\n",
+      },
+    ]);
+    const view = sandbox.runPerception({}) as { flat: string; ns: string };
+    expect(view).toEqual({ flat: "NW", ns: "NW" });
+  });
 });
