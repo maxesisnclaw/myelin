@@ -122,3 +122,23 @@ describe("PzAdapter", () => {
     expect(calls[0]?.body).toEqual({ action: "click_button", windowId: "ISModalDialog#0", internal: "YES" });
   });
 });
+
+test("nav_head forwards onThreat and maxDetours to /ctl/intent", async () => {
+  const seen: Array<{ url: string; body: any }> = [];
+  const adapter = new PzAdapter({
+    baseUrl: "http://bridge.test",
+    fetchImpl: async (url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      seen.push({ url: String(url), body });
+      return new Response(JSON.stringify({ ok: true, accepted: true, seq: 1 }), { status: 200 });
+    },
+  });
+  const res = await adapter.invoke(
+    "nav_head",
+    { dir: "W", dist: 16, run: false, onThreat: "fight_single", maxDetours: 4, wait: false },
+    new AbortController().signal,
+  );
+  expect(res.ok).toBe(true);
+  expect(seen[0]?.body?.params?.onThreat).toBe("fight_single");
+  expect(seen[0]?.body?.params?.maxDetours).toBe(4);
+});

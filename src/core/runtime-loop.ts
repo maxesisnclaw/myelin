@@ -943,9 +943,12 @@ export class RuntimeLoop {
       case "bandage":
         this.pushToast("包扎伤口", "act");
         return;
-      case "combat_stance":
-        this.pushToast("进入战斗姿态", "warn");
+      case "combat_stance": {
+        const stance = typeof params.stance === "string" ? params.stance : "";
+        if (stance === "peel_retreat") this.pushToast("绕开脱离", "act");
+        else this.pushToast("迎战清理", "warn");
         return;
+      }
       case "sleep":
         this.pushToast("躺下睡觉", "act");
         return;

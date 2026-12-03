@@ -61,6 +61,8 @@ const NAV_PARAM_KEYS = [
   "arrivalRadius",
   "threatGuard",
   "bleedGuard",
+  "onThreat",
+  "maxDetours",
 ] as const;
 
 /** Release reasons that mean the order did get done; every other reason is reported as a failure. */
@@ -289,6 +291,12 @@ export const PZ_ENVIRONMENT_CHANGELOG: readonly EnvironmentChange[] = [
     at: "2026-12-03",
     summary:
       "原语手册已补齐世界基础物理机制（步行快于普通僵尸且安静、奔跑噪音极大易引尸潮、绕建筑与进屋关门可断视线）及长期方向；软仓现已开放 knowledge/*.md 专门存放跨世代实战攻略与避坑心得；原先膨胀到 5,300 行、逢怪必开阔地全速狂奔引尸潮的 reflex/* 与 lib/flee.js 已复位回极简轻量安全种子（perception/view.js 与全部 skills/* 完整保留），请让反射保持短小只做瞬时兜底，把路线、甩怪与探索交回高层和技能。",
+  },
+  {
+    id: "pz-nav-combat-blend-078-2026-12-03",
+    at: "2026-12-03",
+    summary:
+      "Bridge 0.7.8 修复了 peel_retreat 在小房间或二楼无威胁时因无法拉出 3 格直线位移而永久踱步的死锁，并在 60Hz 导航层加入了中距离平滑绕怪（室外遇 1.6~5.5 格僵尸自动弧线避让）及 onThreat（evade / fight_single / stop）同帧无缝内联防卫与续走（nav_head / nav_goto 默认 evade，进屋/贴物默认 stop；持趁手武器赶路可传 onThreat: \"fight_single\" 顺手敲掉落单怪再续走）。",
   },
 ];
 
