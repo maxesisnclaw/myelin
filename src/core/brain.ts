@@ -107,12 +107,16 @@ const DEFAULT_MAX_TOOL_ROUNDS = 4;
 export const SET_FOCUS_TOOL: BrainToolSpec = {
   name: "set_focus",
   description:
-    "Set the current main objective shown to the audience: one short line, an optional detail, and an optional reply to the latest viewer message.",
+    "Set the current multi-step macro objective shown to the audience (`title` = higher-level phase goal spanning multiple steps/areas, NOT the immediate micro-action; `note` = current concrete step or status), plus an optional reply to the latest viewer message.",
   parameters: {
     type: "object",
     properties: {
-      title: { type: "string", description: "the main objective, one short line in the audience's language" },
-      note: { type: "string", description: "one short supporting line: where it stands or what it waits for" },
+      title: {
+        type: "string",
+        description:
+          "a phase-level macro goal spanning minutes or areas (do not overwrite it with single-room/single-action micro-steps; change only when the phase is reached or strategy shifts)",
+      },
+      note: { type: "string", description: "one short line for the immediate step right now, progress, or blocker" },
       danmaku_reply: {
         type: "object",
         description: "optional answer to the latest viewer danmaku, shown on the stream for a few seconds",
@@ -169,7 +173,7 @@ export function buildSystemPrompt(manual: string): string {
     "- `revert_module` 回滚一个文件，只动那一个文件。",
     "- 想立刻做一个动作，用 `call_syscall`；持续移动/战斗类原语会立刻返回 `started`，角色边走边受 4Hz 护栏保护，",
     "  走完或被打断会叫你。想把一串动作交给协程慢慢跑，用 `run_skill`；新建的协程技能提交后立刻可以运行。",
-    "- 用 `set_focus` 维护当前主线目标：`title` 是观众在画面右上角看到的那一句话，`note` 是补充；",
+    "- 用 `set_focus` 维护阶段性宏观主线：`title` 写跨区域或跨多步的阶段目标（不要写成眼前这一步的小动作，达成或转向再换），`note` 才写眼下正在做的具体这一步；",
     "  `danmaku_reply` 用来回最近一条弹幕（`user` / `question` 从弹幕块里抄，`reply` 一句话，60 字以内）。",
     "",
     "## 写提交信息",

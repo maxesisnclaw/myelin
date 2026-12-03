@@ -272,6 +272,12 @@ export const PZ_ENVIRONMENT_CHANGELOG: readonly EnvironmentChange[] = [
     summary:
       "Bridge 0.7.7 与 PzAdapter 新增通用 UI 平面：raw.ui 现在原样暴露当前游戏暂停态（paused、gameSpeed）与所有可见顶层窗口（windowId、className、title、text、closable、buttons[{index,internal,text,enabled}]）；并新增通用原子原语 ui_action（click_button / close / set_speed），可自主读取并操作任意游戏弹窗、确认框或解除意外暂停。",
   },
+  {
+    id: "pz-landmarks-enabled-2026-12-03",
+    at: "2026-12-03",
+    summary:
+      "城镇地图数据（objects.lua）现已正确挂载，raw.landmarks 不再是空数组，会持续提供周边 400 格内的城镇地标（如超市、警局、学校、教堂、汽修/废车场、消防局等及其方位、距离与价值），可用于制定真正的跨区域宏观主线。",
+  },
 ];
 
 export class PzAdapter implements EnvironmentAdapter {
