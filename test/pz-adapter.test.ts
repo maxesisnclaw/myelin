@@ -25,6 +25,7 @@ const observationRoutes = {
   "/nearby/doors": { ok: true, doors: [] },
   "/containers": { ok: true, containers: [] },
   "/fences": { ok: true, fences: [] },
+  "/ui/windows": { ok: true, paused: false, gameSpeed: 1, windows: [] },
 };
 
 describe("PzAdapter", () => {
@@ -34,12 +35,13 @@ describe("PzAdapter", () => {
 
     const snapshot = await adapter.raw();
 
-    expect(calls).toHaveLength(7);
+    expect(calls).toHaveLength(8);
     expect(snapshot.seq).toBe(42);
     expect((snapshot.data.state as { name: string }).name).toBe("Tester");
     expect(snapshot.data.doors).toEqual({ ok: true, doors: [] });
+    expect(snapshot.data.ui).toEqual({ ok: true, paused: false, gameSpeed: 1, windows: [] });
     expect(Object.keys(snapshot.data).sort()).toEqual(
-      ["containers", "control", "doors", "fences", "inventory", "landmarks", "sectors", "state", "tick"].sort(),
+      ["containers", "control", "doors", "fences", "inventory", "landmarks", "sectors", "state", "tick", "ui"].sort(),
     );
     expect(snapshot.data.landmarks).toEqual([]);
   });
@@ -103,5 +105,20 @@ describe("PzAdapter", () => {
     await adapter.invoke("combat_stance", { stance: "peel_retreat", params: { dir: "西南" }, wait: false }, new AbortController().signal);
     expect((calls[0]?.body as { anchor?: { dir?: string } })?.anchor?.dir).toBe("NE");
     expect((calls[1]?.body as { params?: { dir?: string } })?.params?.dir).toBe("SW");
+  });
+
+  test("ui_action forwards generic click_button / close / set_speed to POST /ui/action", async () => {
+    const calls: RecordedCall[] = [];
+    const adapter = new PzAdapter({
+      fetchImpl: bridge({ "/ui/action": { ok: true, action: "click_button", windowStillVisible: false } }, calls),
+    });
+    const res = await adapter.invoke(
+      "ui_action",
+      { action: "click_button", windowId: "ISModalDialog#0", internal: "YES" },
+      new AbortController().signal,
+    );
+    expect(res.ok).toBe(true);
+    expect(calls[0]?.url.endsWith("/ui/action")).toBe(true);
+    expect(calls[0]?.body).toEqual({ action: "click_button", windowId: "ISModalDialog#0", internal: "YES" });
   });
 });

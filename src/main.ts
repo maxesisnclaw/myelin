@@ -313,6 +313,9 @@ export function wire(config: MyelinConfig): Wiring {
     ipc,
     output: obs,
     log: (event, data) => logger.log(event, data),
+    onHostStop: (addr) => {
+      ping.trigger(`直播间已停播（Livehime 收到停播指令：${addr.server}，可能是平台切播或主动下播）`, true);
+    },
   });
 
   const danmaku = new BilibiliDanmaku({

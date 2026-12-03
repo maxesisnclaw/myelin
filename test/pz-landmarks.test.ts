@@ -117,6 +117,7 @@ describe("PzAdapter landmarks", () => {
     "/nearby/doors": { ok: true, doors: [] },
     "/containers": { ok: true, containers: [] },
     "/fences": { ok: true, fences: [] },
+    "/ui/windows": { ok: true, paused: false, gameSpeed: 1, windows: [] },
   };
 
   function bridge(): (input: string, init?: RequestInit) => Promise<Response> {

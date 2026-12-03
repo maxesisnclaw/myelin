@@ -115,7 +115,15 @@ describe("the Livehime stream link", () => {
         return () => undefined;
       },
     } as unknown as LivehimeIpc;
-    const link = new LivehimeLink({ ipc, output, now: () => now, recoverMs: 0, stallMs: 30_000 });
+    const hostStops: string[] = [];
+    const link = new LivehimeLink({
+      ipc,
+      output,
+      now: () => now,
+      recoverMs: 0,
+      stallMs: 30_000,
+      onHostStop: (addr) => hostStops.push(addr.server),
+    });
     link.requireStreaming(true);
     await link.ensureStreaming();
 
@@ -128,5 +136,6 @@ describe("the Livehime stream link", () => {
     await new Promise<void>((done) => setTimeout(done, 10));
     expect(output.stopped).toBe(1);
     expect(link.status().streaming).toBe(false);
+    expect(hostStops).toEqual(["rtmp://example/live"]);
   });
 });

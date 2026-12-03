@@ -22,11 +22,12 @@ export const PZ_WORLD_MANUAL = `《PZ 原语手册》
 - doors：附近的门与窗。objectKey、type（door / window）、open、locked、barricaded、x、y、z。
 - containers：附近的容器。containerKey、x、y、z、distance、itemCount、items[]（id、name、fullType、weight）。
 - fences：附近的栅栏。objectKey、x、y、z、distance。
+- ui：当前游戏 UI 平面。paused（游戏是否暂停）、gameSpeed（0=暂停，1=正常倍速）、windows[]（每个可见顶层窗口含 windowId、className、title、text、closable、buttons[{index, internal, text, enabled}]）。
 - landmarks：周边值得跑一趟的地标（地图自带的区域合并出来的点）。id、kind、name、value、x、y、
   direction（方位词）、distance（直线格数）。
 - tick：这一帧的时间戳。
 
-二、原子 syscall（15 个）
+二、原子 syscall（16 个）
 每个都是「下一道意图」，返回 { ok, data | error }；bridge 会拒绝它做不到的事，原因写在 error 里。
 
 - nav_goto{ x, y, z? }：走到一个格子。可选 params：run、allowWindow、allowHop、clearance、
@@ -46,6 +47,9 @@ export const PZ_WORLD_MANUAL = `《PZ 原语手册》
 - bandage{ emergency? }：用随身的干净绷带把还没处理的伤口包上。
 - interact_invoke{ target, path, expectFn?, digest? }：调用游戏自己的右键菜单里的一项。
 - sleep{ objectKey }：走到床上睡觉。
+- ui_action{ action, windowId?, buttonIndex?, internal?, buttonText?, speed? }：通用游戏 UI 操作。
+  action="click_button" 点击可见窗口里的按钮（按 buttonIndex / internal / buttonText 定位）；
+  action="close" 关闭指定 Lua 窗口；action="set_speed" 设游戏倍速（speed=1 解除暂停恢复正常速度）。
 - release_body{ reason? }：立刻松开 cerebellum 对身体的控制。
 
 三、引擎机制事实

@@ -49,6 +49,7 @@ const OBSERVATION_ROUTES = [
   ["doors", "/nearby/doors"],
   ["containers", "/containers"],
   ["fences", "/fences"],
+  ["ui", "/ui/windows"],
 ] as const;
 
 const NAV_PARAM_KEYS = [
@@ -230,6 +231,22 @@ export const PZ_SYSCALLS: readonly SyscallSpec[] = [
     properties: { objectKey: { type: "string" } },
     required: ["objectKey"],
   }),
+  spec(
+    "ui_action",
+    "Interact with any visible game UI window or game speed: click a button, close a Lua window, or set game speed (0..4, 1 = normal/unpause).",
+    {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["click_button", "close", "set_speed"] },
+        windowId: { type: "string" },
+        buttonIndex: { type: "number" },
+        internal: { type: "string" },
+        buttonText: { type: "string" },
+        speed: { type: "number" },
+      },
+      required: ["action"],
+    },
+  ),
   spec("release_body", "Drop the cerebellum's hold on the body at once.", {
     type: "object",
     properties: { reason: { type: "string" } },
@@ -248,6 +265,12 @@ export const PZ_ENVIRONMENT_CHANGELOG: readonly EnvironmentChange[] = [
     at: "2026-12-03",
     summary:
       "Bridge 0.7.6 修复了自动新建存档未走原生默认着装流程的问题：从新开世代起，角色出生默认穿着游戏标准的初始衣裤、袜子与鞋子（shoesCondition > 0），不再光身赤脚开局；原有赤脚/找鞋代码仍可在将来鞋子磨坏或脱落后作为兜底，但「开局必赤脚」的前提已不成立。",
+  },
+  {
+    id: "pz-ui-plane-2026-12-03",
+    at: "2026-12-03",
+    summary:
+      "Bridge 0.7.7 与 PzAdapter 新增通用 UI 平面：raw.ui 现在原样暴露当前游戏暂停态（paused、gameSpeed）与所有可见顶层窗口（windowId、className、title、text、closable、buttons[{index,internal,text,enabled}]）；并新增通用原子原语 ui_action（click_button / close / set_speed），可自主读取并操作任意游戏弹窗、确认框或解除意外暂停。",
   },
 ];
 
@@ -614,6 +637,8 @@ export class PzAdapter implements EnvironmentAdapter {
         return { path: "/interact/invoke", body: params };
       case "sleep":
         return { path: "/action/sleep", body: params };
+      case "ui_action":
+        return { path: "/ui/action", body: params };
       case "release_body":
         return {
           path: "/ctl/release",

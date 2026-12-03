@@ -642,6 +642,8 @@ export interface LivehimeLinkOptions {
   recoverMs?: number;
   /** An active output whose OBS clock has not moved for this long is restarted. */
   stallMs?: number;
+  /** Called when Livehime sends a stop-streaming command (e.g. platform cut or manual stop). */
+  onHostStop?: (addr: StreamAddr) => void;
 }
 
 /**
@@ -687,6 +689,7 @@ export class LivehimeLink {
           this.outputActive = false;
           this.lastAction = "host_stopped";
           this.log("livehime_stop_applied", { server: addr.server });
+          options.onHostStop?.(addr);
         } else {
           this.log("livehime_stop_failed", { code: reply.code, comment: reply.comment });
         }
