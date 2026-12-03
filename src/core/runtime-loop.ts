@@ -222,6 +222,7 @@ export class RuntimeLoop {
   private readonly clock: () => number;
   private readonly listeners = new Set<(event: RuntimeEvent) => void>();
   private readonly health = new Map<string, ModuleHealth>();
+  private readonly faultWakeAt = new Map<string, number>();
   private readonly toasts: ToastLine[] = [];
   private readonly commits: HudCommit[] = [];
   private readonly abort = new AbortController();
@@ -979,16 +980,31 @@ export class RuntimeLoop {
     if (health.consecutiveFaults < limit) return;
     health.consecutiveFaults = 0;
 
-    if (!revertable || moduleKindOf(slot) === null) {
-      this.pushToast("有一处代码反复出错，暂时跳过它", "warn");
+    if (moduleKindOf(slot) === null) {
+      // Adapter reads during world load/respawn or bridge syscall refusals are not mind code faults;
+      // keep health counters accurate without spamming false "code error" toasts to the stream.
       return;
     }
-    try {
-      this.options.mind.revertFile(slot, `连续 ${limit} 次运行出错：${health.lastError}`);
-      health.healthy = true;
-    } catch (revertError) {
+    const reason = health.lastError ?? "unknown error";
+    let rolledBack = false;
+    if (revertable) {
+      try {
+        this.options.mind.revertFile(slot, `连续 ${limit} 次运行出错：${reason}`);
+        health.healthy = true;
+        rolledBack = true;
+      } catch (revertError) {
+        this.pushToast("有一处代码反复出错，暂时跳过它", "warn");
+        health.lastError = `${reason}; rollback refused: ${describe(revertError)}`;
+      }
+    } else {
       this.pushToast("有一处代码反复出错，暂时跳过它", "warn");
-      health.lastError = `${health.lastError}; rollback refused: ${describe(revertError)}`;
+    }
+    const now = this.clock();
+    const lastWake = this.faultWakeAt.get(slot) ?? 0;
+    if (now - lastWake >= 30_000) {
+      this.faultWakeAt.set(slot, now);
+      const outcome = rolledBack ? "已自动回滚到上一版" : "无法自动回滚，已暂时跳过";
+      this.wakeL2(`模块 ${slot} 连续 ${limit} 次运行抛错（${reason}），${outcome}。请读源码定位原因并派后台任务修复。`);
     }
   }
 

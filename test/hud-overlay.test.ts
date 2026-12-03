@@ -406,4 +406,9 @@ describe("HUD server", () => {
     const css = readFileSync(join(PUBLIC_DIR, "standby.css"), "utf8");
     expect(css).toMatch(/\.st-count\[hidden\]\s*\{\s*display:\s*none;/);
   });
+
+  test("overlay.css anchors newest toast at the bottom and stacks older toasts upward", () => {
+    const css = readFileSync(join(PUBLIC_DIR, "overlay.css"), "utf8");
+    expect(css).toMatch(/\.toasts\s*\{[^}]*flex-direction:\s*column-reverse;/);
+  });
 });

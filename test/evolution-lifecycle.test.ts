@@ -256,3 +256,70 @@ describe("MindTaskRunner network retry & delete_module", () => {
     expect(repo.listFiles()).not.toContain("skills/redundant.js");
   });
 });
+
+describe("RuntimeLoop fault toast hygiene & L2 self-repair wake", () => {
+  test("adapter failures do not spam false code-error toasts, while real mind module faults wake L2", async () => {
+    const { repo } = freshMindRepo();
+    let now = 2_000_000;
+    let failAdapter = true;
+
+    const adapter: EnvironmentAdapter = {
+      name: "stub",
+      manual: "stub",
+      syscalls: [],
+      async raw(): Promise<RawSnapshot> {
+        if (failAdapter) throw new Error("/state answered HTTP 409: not_in_game");
+        return { t: now, seq: 1, data: { state: { health: 90, nearestZombies: [] } } };
+      },
+      async invoke(): Promise<SyscallResult> {
+        return { ok: true };
+      },
+    };
+
+    const wakes: string[] = [];
+    const brain = new Brain({
+      llm: { baseUrl: "http://mock.local/v1", model: "mock", apiKey: "k" },
+      manual: "stub",
+      tools: { adapter, mind: repo, latestRaw: () => ({ t: now, seq: 1, data: {} }), runSkill: async () => ({ ok: true }) },
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ role: string; content: string }> };
+        const lastUser = [...body.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+        wakes.push(lastUser);
+        return jsonResp({ choices: [{ message: { content: "已收到故障，准备修复。" } }] });
+      },
+    });
+
+    const loop = new RuntimeLoop({
+      adapter,
+      mind: repo,
+      repoDisplay: "test/repo",
+      clock: () => now,
+      brainIntervalMs: 0,
+      maxConsecutiveFaults: 3,
+    });
+    loop.attachBrain(brain);
+
+    // 4 consecutive adapter failures must NOT emit any "有一处代码反复出错" toast
+    for (let i = 0; i < 4; i++) {
+      await loop.tick();
+      now += 250;
+    }
+    expect(loop.getState().toasts.some((t) => t.text.includes("代码反复出错"))).toBe(false);
+    expect(wakes).toHaveLength(0);
+
+    // A real mind module throwing 3 times rolls back AND wakes L2 with the module path and error
+    failAdapter = false;
+    repo.proposeChange({
+      path: "reflex/motion.js",
+      code: "export function step(view, raw, mem) { if (raw && raw.state && raw.state.health === 90) throw new Error('boom_motion'); return { action: null }; }\n",
+      message: "测试会抛错的运动反射",
+      reason: "test",
+    });
+    for (let i = 0; i < 3; i++) {
+      await loop.tick();
+      now += 250;
+    }
+    await loop.whenBrainIdle();
+    expect(wakes.some((w) => w.includes("reflex/motion.js") && w.includes("boom_motion"))).toBe(true);
+  });
+});
