@@ -12,6 +12,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { ActivitySummary } from "./activity-tracker";
 
 export interface GenerationRun {
   generation: number;
@@ -24,6 +25,7 @@ export interface GenerationRun {
   gameDays: number;
   zombieKills: number;
   cause: string;
+  activity?: ActivitySummary;
 }
 
 export interface GenerationDeath {
@@ -88,6 +90,7 @@ export interface GenerationReview {
   zombieKills: number;
   /** The last minute, one line per two seconds. */
   telemetry: string;
+  activity?: ActivitySummary;
 }
 
 export interface GenerationCycleOptions {
@@ -96,6 +99,8 @@ export interface GenerationCycleOptions {
   world: WorldPort;
   /** L2's cross-generation turn; it may commit into the mind repository. */
   review: (packet: GenerationReview) => Promise<unknown>;
+  /** Current generation activity summary, frozen into `generations.json` and review packet on death. */
+  activitySummary?: () => ActivitySummary | undefined;
   /** Called after the new character stands in the world, before the loop resumes: reset L2 history and `mem`. */
   onStart?: () => void | Promise<void>;
   /** The maintenance doorbell: a run that ended far too early. */
@@ -315,6 +320,7 @@ export class GenerationCycle {
     if (this.countdownEndsAt !== null) return this.view();
     const endedAt = this.now();
     const generation = this.ledger.generation;
+    const activity = this.options.activitySummary?.();
     const run: GenerationRun = {
       generation,
       saveName: saveNameOf(generation),
@@ -324,6 +330,7 @@ export class GenerationCycle {
       gameDays: observation.gameDay,
       zombieKills: observation.zombieKills,
       cause: observation.deathCause,
+      ...(activity === undefined ? {} : { activity }),
     };
     this.ledger.recordDeath(run);
     this.log("generation_death", { generation, cause: run.cause, aliveMs: run.aliveMs, gameDays: run.gameDays });
@@ -336,6 +343,7 @@ export class GenerationCycle {
       gameDays: run.gameDays,
       zombieKills: run.zombieKills,
       telemetry: this.telemetryText(),
+      ...(activity === undefined ? {} : { activity }),
     };
     this.reviewDone = Promise.resolve()
       .then(() => this.options.review(packet))

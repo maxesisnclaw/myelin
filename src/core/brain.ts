@@ -46,7 +46,7 @@ export interface FocusState {
 
 export type BrainEvent =
   | { type: "content"; text: string }
-  | { type: "tool"; name: string; ok: boolean }
+  | { type: "tool"; name: string; ok: boolean; argsSummary?: string; resultSummary?: string }
   | { type: "usage"; usage: TokenUsage }
   /** One request's own tokens, for a 24 h ledger; `usage` stays the running total. */
   | { type: "usageDelta"; usage: { input: number; output: number; cacheRead: number; cacheWrite: number } }
@@ -269,6 +269,23 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function summarizeToolPayload(value: unknown, maxLen = 200): string {
+  if (value === undefined) return "";
+  let text: string;
+  if (typeof value === "string") {
+    text = value;
+  } else {
+    try {
+      text = JSON.stringify(value) ?? "";
+    } catch {
+      text = String(value);
+    }
+  }
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}…`;
+}
+
 function summarize(message: ChatMessage): string {
   const content = typeof message.content === "string" ? message.content.replace(/\s+/g, " ").trim() : "";
   if (message.role === "tool") {
@@ -292,6 +309,7 @@ export class Brain {
   private readonly agent: Agent;
   private readonly lifeNote: LifeNotePort;
   private readonly handoverRunner: ContextHandoverRunner;
+  private readonly pendingToolSummaries = new Map<string, { argsSummary: string; resultSummary: string }>();
   private usage: TokenUsage = emptyUsage();
   private currentFocus: FocusState | null = null;
   private pendingQuestion = "";
@@ -505,10 +523,14 @@ export class Brain {
       label: spec.name,
       description: spec.description,
       parameters: spec.parameters,
-      execute: async (_id, params) => {
+      execute: async (id, params) => {
         const args = asRecord(params) ?? {};
         const result = await this.runToolCall(spec.name, args, allowDirectPropose);
         const ok = asRecord(result)?.ok !== false;
+        this.pendingToolSummaries.set(id, {
+          argsSummary: summarizeToolPayload(args, 200),
+          resultSummary: summarizeToolPayload(result, 200),
+        });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(result) ?? "null" }],
           details: (result ?? null) as JsonValue,
@@ -576,7 +598,15 @@ export class Brain {
     }
     if (event.type === "tool_execution_end") {
       this.turnToolCalls += 1;
-      this.emit({ type: "tool", name: event.toolName, ok: event.isError !== true });
+      const summary = this.pendingToolSummaries.get(event.toolCallId);
+      this.pendingToolSummaries.delete(event.toolCallId);
+      this.emit({
+        type: "tool",
+        name: event.toolName,
+        ok: event.isError !== true,
+        argsSummary: summary?.argsSummary ?? "",
+        resultSummary: summary?.resultSummary ?? summarizeToolPayload(event.result, 200),
+      });
     }
   }
 

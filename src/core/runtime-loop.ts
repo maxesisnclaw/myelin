@@ -14,6 +14,7 @@ import { FlightRecorder } from "./flight-recorder";
 import { moduleKindOf, type MindSandbox } from "./sandbox";
 import { SkillStepDriver, asGuard } from "./stepper";
 import type { MindRepo } from "./mind-repo";
+import type { ActivityTracker } from "../stream/activity-tracker";
 import type { GenerationCycle, GenerationObservation, GenerationReview, GenerationView } from "../stream/generation-cycle";
 import type { CostWindow } from "../stream/token-cost";
 
@@ -139,6 +140,8 @@ export interface RuntimeLoopOptions {
   onEvent?: (event: RuntimeEvent) => void;
   /** Tracks which upstream environment changelog entries have already been announced to L2. */
   changelogStore?: EnvironmentChangelogStore;
+  /** Lightweight 4 Hz activity ledger for the current generation. */
+  activity?: ActivityTracker;
   clock?: () => number;
 }
 
@@ -152,6 +155,12 @@ interface Action {
   params: Record<string, unknown>;
 }
 
+interface PreemptOrigin {
+  x: number;
+  y: number;
+  reason: string;
+}
+
 /**
  * One sustained syscall running under the loop. It is started, never awaited: every tick still reads the
  * world and runs `guard.js`, and only when it is over does the coroutine (or L2) hear about it.
@@ -162,6 +171,7 @@ interface InFlightSyscall {
   params: Record<string, unknown>;
   /** The guard reason that started it, when it is the guard's own escape: the same threat does not cut it short. */
   trigger?: string;
+  preemptOrigin?: PreemptOrigin;
   controller: AbortController;
   finished: boolean;
   result: SyscallStatus | null;
@@ -228,6 +238,7 @@ export class RuntimeLoop {
   private readonly abort = new AbortController();
   private readonly flight: FlightRecorder;
   private readonly changelogStore: EnvironmentChangelogStore | null;
+  private readonly activity: ActivityTracker | null;
 
   private brain: Brain | null = null;
   private detachBrain: (() => void) | null = null;
@@ -266,6 +277,8 @@ export class RuntimeLoop {
     this.clock = options.clock ?? (() => Date.now());
     this.flight = new FlightRecorder({ clock: this.clock });
     this.changelogStore = options.changelogStore ?? null;
+    this.activity = options.activity ?? null;
+    this.generation = options.generation ?? null;
     this.mind.onCommit((event) => this.handleCommit(event));
     // the card and `/status` show the mind's newest commits from the moment the daemon boots, not only
     // the ones this process happened to witness
@@ -299,6 +312,9 @@ export class RuntimeLoop {
     this.detachBrain?.();
     this.brain = brain;
     this.detachBrain = brain.subscribe((event) => {
+      if (event.type === "tool") {
+        this.activity?.recordToolCall(event.name);
+      }
       if (event.type === "focus") {
         this.focus = event.focus;
         this.emit({ type: "macroGoal", goal: this.macroGoal() });
@@ -360,6 +376,18 @@ export class RuntimeLoop {
     this.ticking = true;
     try {
       this.ensureSandbox();
+      if (this.isGenerationPaused()) {
+        if (this.skill !== null || this.inFlight !== null) {
+          this.abortInFlight("the generation ended");
+          this.skill?.driver.dispose();
+          this.skill = null;
+          this.pendingInput = null;
+          this.emit({ type: "activeSkill", skill: null });
+        }
+        this.noteStandby(this.generation?.dead === true);
+        this.emit({ type: "snapshot", snapshot: this.getState() });
+        return;
+      }
       const raw = await this.runSlot("adapter", () => this.options.adapter.raw(), false, this.options.adapterTimeoutMs ?? 8000);
       if (raw === null) {
         this.bridgeFaults += 1;
@@ -395,6 +423,7 @@ export class RuntimeLoop {
       }
 
       if (!dead) {
+        this.activity?.recordTick(raw.data, this.generation?.generation ?? 1);
         this.consumeFinishedSyscall();
         if (this.skill !== null) {
           await this.advanceSkill();
@@ -565,13 +594,20 @@ export class RuntimeLoop {
   }
 
   /** Start a sustained syscall and return at once. The guard keeps running over it on every tick. */
-  private beginSyscall(kind: InFlightSyscall["kind"], name: string, params: Record<string, unknown>, trigger?: string): void {
+  private beginSyscall(
+    kind: InFlightSyscall["kind"],
+    name: string,
+    params: Record<string, unknown>,
+    trigger?: string,
+    preemptOrigin?: PreemptOrigin,
+  ): void {
     const controller = new AbortController();
     const inFlight: InFlightSyscall = {
       kind,
       name,
       params: { ...params },
       ...(trigger === undefined ? {} : { trigger }),
+      ...(preemptOrigin === undefined ? {} : { preemptOrigin }),
       controller,
       finished: false,
       result: null,
@@ -620,6 +656,15 @@ export class RuntimeLoop {
     }
     this.lastAction = `${inFlight.name} ${JSON.stringify(inFlight.params)}`;
     if (result.ok) this.autoToast(inFlight.name, inFlight.params, result);
+    if (inFlight.kind === "reflex" && inFlight.preemptOrigin !== undefined) {
+      const end = this.playerCoords();
+      const origin = inFlight.preemptOrigin;
+      const toText = end ? `(${end.x},${end.y})` : "当前位置";
+      this.flight.record(
+        "reflex",
+        `[guard 贴脸撤离] 因${origin.reason}从 (${origin.x},${origin.y}) 撤离至 ${toText}，非上一次导航漂移 (${result.ok ? "ok" : `FAIL(${result.error ?? "unknown"})`})`,
+      );
+    }
     if (inFlight.kind === "call") {
       const outcome = result.ok ? "做完了" : `没做成：${result.error ?? "原因不明"}`;
       this.wakeL2(`刚才那个动作 ${inFlight.name} ${outcome}。看看现场，决定下一步。`);
@@ -649,18 +694,28 @@ export class RuntimeLoop {
       this.ensureSandbox().runReflex("guard", this.view, raw.data, this.memory));
     const decision = asGuard(guard);
     if (decision?.interrupt === true) {
+      const origin = this.playerCoords();
+      const reason = decision.reason ?? "被安全护栏抢占";
+      const targetText = this.formatRetreatTarget(decision.action);
+      const preemptNote =
+        origin !== null
+          ? `[guard 贴脸撤离] 因${reason}从 (${origin.x},${origin.y}) 触发撤离${targetText}，非上一次导航漂移`
+          : `[guard 贴脸撤离] 因${reason}触发撤离${targetText}，非上一次导航漂移`;
       this.flight.record(
         "reflex",
-        `guard INTERRUPT skill=${session.name} reason=${decision.reason ?? "none"}${decision.action ? ` -> ${decision.action.name} ${JSON.stringify(decision.action.params ?? {})}` : ""}`,
+        `${preemptNote} skill=${session.name}${decision.action ? ` -> ${decision.action.name} ${JSON.stringify(decision.action.params ?? {})}` : ""}`,
       );
       this.abortInFlight("guard preempted the skill");
       session.driver.dispose();
       this.skill = null;
       this.pendingInput = null;
       this.emit({ type: "activeSkill", skill: null });
-      if (decision.action != null) await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} }, decision.reason);
+      if (decision.action != null) {
+        const preemptOrigin = origin !== null ? { x: origin.x, y: origin.y, reason } : undefined;
+        await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} }, decision.reason, preemptOrigin);
+      }
       this.pushToast(`打断：${decision.reason ?? "有更要紧的事"}`, "warn");
-      this.wakeL2(`刚打断了一个技能（${decision.reason ?? "被安全护栏抢占"}），接手处理。`);
+      this.wakeL2(`刚打断了一个技能 ${session.name}（${preemptNote}），接手处理。`);
       return;
     }
 
@@ -710,16 +765,25 @@ export class RuntimeLoop {
     if (decision?.interrupt !== true) return;
     // the guard's own escape is already running: the same threat does not cut it short
     if (this.inFlight !== null && decision.reason !== undefined && this.inFlight.trigger === decision.reason) return;
+    const origin = this.playerCoords();
+    const reason = decision.reason ?? "被安全护栏抢占";
+    const targetText = this.formatRetreatTarget(decision.action);
+    const preemptNote =
+      origin !== null
+        ? `[guard 贴脸撤离] 因${reason}从 (${origin.x},${origin.y}) 触发撤离${targetText}，非上一次导航漂移`
+        : `[guard 贴脸撤离] 因${reason}触发撤离${targetText}，非上一次导航漂移`;
+    const interruptedName = this.inFlight?.name ?? "none";
     this.flight.record(
       "reflex",
-      `guard INTERRUPT busy=${this.inFlight?.name ?? "none"} reason=${decision.reason ?? "none"}${decision.action ? ` -> ${decision.action.name} ${JSON.stringify(decision.action.params ?? {})}` : ""}`,
+      `${preemptNote} busy=${interruptedName}${decision.action ? ` -> ${decision.action.name} ${JSON.stringify(decision.action.params ?? {})}` : ""}`,
     );
     this.abortInFlight("guard preempted a sustained call");
     if (decision.action != null) {
-      await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} }, decision.reason);
+      const preemptOrigin = origin !== null ? { x: origin.x, y: origin.y, reason } : undefined;
+      await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} }, decision.reason, preemptOrigin);
     }
     this.pushToast(`打断：${decision.reason ?? "有更要紧的事"}`, "warn");
-    this.wakeL2(`刚打断了一个正在进行的长动作（${decision.reason ?? "被安全护栏抢占"}），接手处理。`);
+    this.wakeL2(`刚打断了一个正在进行的长动作 ${interruptedName}（${preemptNote}），接手处理。`);
   }
 
   private async runReflexChain(): Promise<void> {
@@ -746,7 +810,7 @@ export class RuntimeLoop {
     }
   }
 
-  private async dispatch(action: Action, trigger?: string): Promise<SyscallStatus | null> {
+  private async dispatch(action: Action, trigger?: string, preemptOrigin?: PreemptOrigin): Promise<SyscallStatus | null> {
     const key = `${action.name} ${JSON.stringify(action.params)}`;
     const now = this.clock();
     const inertia = this.options.actionInertiaMs ?? 2000;
@@ -754,7 +818,7 @@ export class RuntimeLoop {
     this.lastDispatch = { key, at: now };
     this.lastAction = `${action.name} ${JSON.stringify(action.params)}`;
     if (this.isLongRunning(action.name)) {
-      this.beginSyscall("reflex", action.name, action.params, trigger);
+      this.beginSyscall("reflex", action.name, action.params, trigger, preemptOrigin);
       return null;
     }
     const result = await this.runSlot(`syscall:${action.name}`, () =>
@@ -773,6 +837,7 @@ export class RuntimeLoop {
     const interval = this.options.brainIntervalMs ?? 20000;
     if (interval <= 0 || this.brain === null || this.thinking) return;
     if (this.skill !== null) return;
+    if (this.inFlight !== null && this.clock() - this.inFlight.startedAt < 60_000) return;
     if (this.clock() - this.lastWakeAt < interval) return;
     const prompt = this.mind.codeEvolutionAllowed
       ? "有一会儿没做事了：看一眼现场，决定下一步做什么；改代码也行，继续跑也行。"
@@ -787,6 +852,7 @@ export class RuntimeLoop {
     this.lastDispatch = null;
     this.queuedWake = null;
     this.flight.clear();
+    this.activity?.reset();
     this.abortInFlight("a new generation took the body");
     if (this.skill !== null) {
       this.skill.driver.dispose();
@@ -822,8 +888,20 @@ export class RuntimeLoop {
     const closingLine = this.mind.codeEvolutionAllowed
       ? "结合黑盒轨迹和遥测定位真正的根因，用 propose_module 提交改进，或用 delete_module 退役多余/过时的技能和无用库；如果现有逻辑已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。"
       : "当前处于路线 A 模式（L1 肌肉代码已锁定，无需也不可修改 JS 模块）。请结合黑盒轨迹、遥测和本世活笔记总结真正的生存教训与战术失误，用 propose_module 更新跨世代攻略 knowledge/*.md（或用 delete_module 清理过时攻略文档）；如果现有攻略已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。";
+    const activity = packet.activity ?? this.activity?.summary();
+    const activityLines = activity
+      ? [
+          "",
+          "这是本代活跃度指标摘要：",
+          `- 累计移动 ${activity.distanceWalked} 格，距出生点最远 ${activity.maxHomeDist} 格，访问独立建筑 ${activity.buildingsVisited} 栋，峰值负重 ${activity.peakInventoryWeight}，装备武器数 ${activity.weaponsEquippedCount}`,
+          `- 时长分布（总 ${activity.totalTicks} ticks）：睡眠占比 ${Math.round(activity.sleepRatio * 100)}%，室外占比 ${Math.round(activity.outdoorRatio * 100)}%，静止发呆占比 ${Math.round(activity.idleRatio * 100)}%`,
+          `- 工具调用统计：L1 技能 ${activity.l1SkillCalls} 次，原始 syscall ${activity.rawSyscallCalls} 次，inspect_raw ${activity.inspectRawCalls} 次`,
+          "【重要提醒】不要在安全屋苟着刷天数，白天主动探索搜刮与清怪，优先调用 L1 技能。",
+        ]
+      : ["", "【重要提醒】不要在安全屋苟着刷天数，白天主动探索搜刮与清怪，优先调用 L1 技能。"];
     const rawTrigger = [
       `第 ${packet.generation} 代刚刚结束：${packet.cause}。活了约 ${Math.max(1, Math.round(packet.aliveMs / 60_000))} 分钟，撑到第 ${packet.gameDays} 天，击杀 ${packet.zombieKills} 只僵尸。`,
+      ...activityLines,
       "",
       "这是本代最后 60 秒的遥测：",
       packet.telemetry,
@@ -848,6 +926,34 @@ export class RuntimeLoop {
     } finally {
       this.thinking = false;
     }
+  }
+
+  private isGenerationPaused(): boolean {
+    return this.generation?.dead === true || this.generation?.busy === true;
+  }
+
+  private playerCoords(): { x: number; y: number } | null {
+    const state = asRecord(this.lastRaw?.data.state);
+    if (state === null) return null;
+    const x = state.x;
+    const y = state.y;
+    if (typeof x !== "number" || !Number.isFinite(x) || typeof y !== "number" || !Number.isFinite(y)) return null;
+    return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 };
+  }
+
+  private formatRetreatTarget(action: { name: string; params?: Record<string, unknown> } | null | undefined): string {
+    if (action == null) return "";
+    const params = asRecord(action.params);
+    if (params !== null && typeof params.x === "number" && typeof params.y === "number") {
+      const tx = Math.round(params.x * 10) / 10;
+      const ty = Math.round(params.y * 10) / 10;
+      return `至 (${tx},${ty})`;
+    }
+    if (params !== null && typeof params.dir === "string") {
+      const dist = typeof params.dist === "number" ? ` ${params.dist}格` : "";
+      return `（${action.name} ${params.dir}${dist}）`;
+    }
+    return `（${action.name}）`;
   }
 
   /** The compact view a background task gets: enough to see the world, nothing of the game history. */

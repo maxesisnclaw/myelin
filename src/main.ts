@@ -19,6 +19,7 @@ import { describeMindTaskResult, MindTaskRunner } from "./core/mind-task";
 import { MindRepo } from "./core/mind-repo";
 import { RuntimeLoop } from "./core/runtime-loop";
 import { HudServer } from "./hud/server";
+import { ActivityTracker } from "./stream/activity-tracker";
 import { BilibiliDanmaku, DanmakuInbox, loadBilibiliConfig, type BilibiliConfig } from "./stream/bilibili-danmaku";
 import { GenerationCycle, type WorldHealth, type WorldPort } from "./stream/generation-cycle";
 import { LivehimeIpc, LivehimeLink, loadLivehimeConfig, type LivehimeConfig } from "./stream/livehime-ipc";
@@ -188,6 +189,7 @@ export interface Wiring {
   adapter: PzAdapter;
   mind: MindRepo;
   runtime: RuntimeLoop;
+  activity: ActivityTracker;
   brain: Brain;
   mindTasks: MindTaskRunner | null;
   hud: HudServer;
@@ -237,6 +239,9 @@ export function wire(config: MyelinConfig): Wiring {
 
   const changelogStore = new EnvironmentChangelogStore(join(config.dataDir, "seen-env-changes.json"));
   const lifeNote = new LifeNote({ file: join(config.dataDir, "life-note.md") });
+  const activity = new ActivityTracker({
+    onDayMilestone: (milestone) => logger.log("day_milestone", { ...milestone }),
+  });
 
   const runtime = new RuntimeLoop({
     adapter,
@@ -248,6 +253,7 @@ export function wire(config: MyelinConfig): Wiring {
     cost: () => tokens.window(),
     danmakuFeed: { take: () => inboxHolder.current?.take() ?? null },
     changelogStore,
+    activity,
     onFault: (kind) => ping.noteCrash(kind),
     onHealthy: () => ping.noteRecovered(),
     onEvent: () => undefined,
@@ -313,7 +319,14 @@ export function wire(config: MyelinConfig): Wiring {
       tokens.record(config.llm.model, event.usage);
       logger.log("l2_call", { usage: event.usage, cost24h: tokens.window().text, contextMetrics: brain.contextMetrics });
     }
-    if (event.type === "tool") logger.log("l2_tool", { name: event.name, ok: event.ok });
+    if (event.type === "tool") {
+      logger.log("l2_tool", {
+        name: event.name,
+        ok: event.ok,
+        argsSummary: event.argsSummary ?? "",
+        resultSummary: event.resultSummary ?? "",
+      });
+    }
     if (event.type === "error") logger.log("l2_error", { error: event.error });
   });
 
@@ -321,6 +334,7 @@ export function wire(config: MyelinConfig): Wiring {
     dataDir: config.dataDir,
     world: adapter as unknown as WorldPort,
     review: (packet) => runtime.reviewGeneration(packet),
+    activitySummary: () => activity.summary(),
     onStart: () => runtime.resetForNewGeneration(),
     onRunEnded: (run) => ping.noteRunEnded(run.aliveMs),
     onEvent: (event) =>
@@ -420,6 +434,7 @@ export function wire(config: MyelinConfig): Wiring {
         },
         cost24h: tokens.window(),
         contextMetrics: brain.contextMetrics,
+        currentActivity: activity.summary(),
         maintainerPing: ping.status(),
         mindTasks: mindTasks ? mindTasks.status() : { enabled: false, running: null, queued: [], recent: [] },
         allowCodeEvolution: config.allowCodeEvolution,
@@ -432,6 +447,7 @@ export function wire(config: MyelinConfig): Wiring {
     adapter,
     mind,
     runtime,
+    activity,
     brain,
     mindTasks,
     hud,
