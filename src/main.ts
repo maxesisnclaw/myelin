@@ -40,6 +40,8 @@ export interface MyelinConfig {
   mindRepo: string;
   deployKeyPath: string | undefined;
   autoPush: boolean;
+  /** Route A scaffolding: when false, L1 JS modules are locked and background coding tasks are disabled. */
+  allowCodeEvolution: boolean;
   repoDisplay: string;
   port: number;
   host: string;
@@ -139,6 +141,7 @@ export function loadConfig(base: Env = process.env): MyelinConfig {
     mindRepo: resolve(text(env, ["MYELIN_MIND_REPO", "MYELIN_MIND_DIR"], join(repoRoot, "../myelin-pz-mind"))),
     deployKeyPath: text(env, ["MYELIN_MIND_DEPLOY_KEY", "MYELIN_DEPLOY_KEY_PATH"], "") || undefined,
     autoPush: flag(env, ["MYELIN_MIND_AUTO_PUSH", "MYELIN_AUTO_PUSH"], false),
+    allowCodeEvolution: env.MYELIN_ALLOW_CODE_EVOLUTION?.trim() !== "false",
     repoDisplay: text(env, ["MYELIN_MIND_REPO_DISPLAY", "MYELIN_REPO_DISPLAY"], "github.com/maxesisnclaw/myelin-pz-mind"),
     port: numberFrom(env, ["MYELIN_PORT", "MYELIN_HUD_PORT"], 18999),
     host: text(env, ["MYELIN_HUD_HOST"], "0.0.0.0"),
@@ -186,7 +189,7 @@ export interface Wiring {
   mind: MindRepo;
   runtime: RuntimeLoop;
   brain: Brain;
-  mindTasks: MindTaskRunner;
+  mindTasks: MindTaskRunner | null;
   hud: HudServer;
   generation: GenerationCycle;
   obs: ObsController;
@@ -212,6 +215,7 @@ export function wire(config: MyelinConfig): Wiring {
     dir: config.mindRepo,
     autoPush: config.autoPush,
     deployKeyPath: config.deployKeyPath,
+    allowCodeEvolution: config.allowCodeEvolution,
     log: (line) => logger.log("mind", { line }),
   });
   mind.open();
@@ -249,39 +253,42 @@ export function wire(config: MyelinConfig): Wiring {
     onEvent: () => undefined,
   });
 
-  const mindTasks = new MindTaskRunner({
-    mind,
-    llm: config.llm,
-    manual: adapter.manual ?? "",
-    contextWindow: config.contextWindow,
-    maxOutputTokens: config.maxOutputTokens,
-    situation: () => runtime.situationSnapshot(),
-    latestRaw: () => runtime.latest,
-    onUsage: (usage) => {
-      tokens.record(config.llm.model, usage);
-      logger.log("mind_task_call", { usage });
-    },
-    onComplete: (result) => {
-      logger.log("mind_task_done", {
-        id: result.id,
-        status: result.status,
-        goals: result.goal,
-        commits: result.commits.map((commit) => commit.sha.slice(0, 7)),
-        summary: result.summary,
-        error: result.error ?? null,
-      });
-      runtime.wakeL2(describeMindTaskResult(result));
-    },
-    onEvent: (event) => {
-      const task = event.task;
-      logger.log("mind_task_event", { kind: event.type, id: task.id, goal: "goal" in task ? task.goal : "" });
-    },
-  });
+  const mindTasks: MindTaskRunner | null = config.allowCodeEvolution
+    ? new MindTaskRunner({
+        mind,
+        llm: config.llm,
+        manual: adapter.manual ?? "",
+        contextWindow: config.contextWindow,
+        maxOutputTokens: config.maxOutputTokens,
+        situation: () => runtime.situationSnapshot(),
+        latestRaw: () => runtime.latest,
+        onUsage: (usage) => {
+          tokens.record(config.llm.model, usage);
+          logger.log("mind_task_call", { usage });
+        },
+        onComplete: (result) => {
+          logger.log("mind_task_done", {
+            id: result.id,
+            status: result.status,
+            goals: result.goal,
+            commits: result.commits.map((commit) => commit.sha.slice(0, 7)),
+            summary: result.summary,
+            error: result.error ?? null,
+          });
+          runtime.wakeL2(describeMindTaskResult(result));
+        },
+        onEvent: (event) => {
+          const task = event.task;
+          logger.log("mind_task_event", { kind: event.type, id: task.id, goal: "goal" in task ? task.goal : "" });
+        },
+      })
+    : null;
 
   const brain = new Brain({
     llm: config.llm,
     manual: adapter.manual ?? "",
     lifeNote,
+    allowCodeEvolution: config.allowCodeEvolution,
     contextWindow: config.contextWindow,
     maxOutputTokens: config.maxOutputTokens,
     handover: {
@@ -295,7 +302,9 @@ export function wire(config: MyelinConfig): Wiring {
       latestRaw: () => runtime.latest,
       runSkill: async (skill, params) => runtime.startSkill(skill, params),
       callSyscall: (name, params) => runtime.startSyscall(name, params),
-      mindTasks: { spawn: (input) => mindTasks.spawn(input), status: () => mindTasks.status() },
+      ...(mindTasks === null
+        ? {}
+        : { mindTasks: { spawn: (input) => mindTasks.spawn(input), status: () => mindTasks.status() } }),
     },
   });
   runtime.attachBrain(brain);
@@ -412,7 +421,8 @@ export function wire(config: MyelinConfig): Wiring {
         cost24h: tokens.window(),
         contextMetrics: brain.contextMetrics,
         maintainerPing: ping.status(),
-        mindTasks: mindTasks.status(),
+        mindTasks: mindTasks ? mindTasks.status() : { enabled: false, running: null, queued: [], recent: [] },
+        allowCodeEvolution: config.allowCodeEvolution,
       };
     },
   });
@@ -454,6 +464,7 @@ async function check(): Promise<void> {
   );
   console.log(`data        ${config.dataDir}`);
   console.log(`mind        ${config.mindRepo}`);
+  console.log(`code evol   ${config.allowCodeEvolution ? "on" : "off (route A)"}`);
   console.log(`auto push   ${config.autoPush ? "on" : "off"}`);
   console.log(`repo        ${config.repoDisplay}`);
   console.log(`hud         ${config.host}:${config.port}${config.hudToken ? " (token required)" : ""}`);
@@ -497,6 +508,7 @@ async function run(): Promise<void> {
     livehime: config.livehime.enabled,
     danmaku: config.bilibili.roomId !== null,
     autoPush: config.autoPush,
+    allowCodeEvolution: config.allowCodeEvolution,
   });
 
   hud.start();

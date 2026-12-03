@@ -36,6 +36,8 @@ export interface BrainToolDeps {
   lifeNote?: LifeNotePort;
   /** True only for a cross-generation review turn or an offline test; the foreground never writes code itself. */
   allowDirectPropose?: boolean;
+  /** Route A scaffolding: when false, foreground directly manages knowledge/*.md and JS code evolution is disabled. */
+  allowCodeEvolution?: boolean;
   signal?: AbortSignal;
 }
 
@@ -157,6 +159,22 @@ export const BRAIN_TOOLS: readonly BrainToolSpec[] = [
   },
 ];
 
+const PROPOSE_KNOWLEDGE_TOOL: BrainToolSpec = {
+  name: "propose_module",
+  description:
+    "Write or update a cross-generation playbook under knowledge/*.md (route A: JS modules are locked; only knowledge/*.md may be updated).",
+  parameters: {
+    type: "object",
+    properties: {
+      path: stringSchema("knowledge markdown path, e.g. knowledge/survival_playbook.md"),
+      code: stringSchema("the full markdown content"),
+      commit_message: stringSchema("git commit subject, in the audience's plain language"),
+      reason: stringSchema("why this knowledge update exists, stored in the manifest"),
+    },
+    required: ["path", "code", "commit_message", "reason"],
+  },
+};
+
 const DELETE_TOOL: BrainToolSpec = {
   name: "delete_module",
   description: "Retire an obsolete or redundant module under skills/ or lib/. Core perception/reflex slots cannot be deleted.",
@@ -171,8 +189,33 @@ const DELETE_TOOL: BrainToolSpec = {
   },
 };
 
-/** The foreground surface; direct write/delete tools are only spliced in for a review turn or an offline test. */
-export function brainToolsFor(allowDirectPropose: boolean): BrainToolSpec[] {
+const DELETE_KNOWLEDGE_TOOL: BrainToolSpec = {
+  name: "delete_module",
+  description: "Retire an obsolete playbook under knowledge/*.md (route A: JS modules are locked).",
+  parameters: {
+    type: "object",
+    properties: {
+      path: stringSchema("knowledge markdown path, e.g. knowledge/old_notes.md"),
+      commit_message: stringSchema("git commit subject, in the audience's plain language"),
+      reason: stringSchema("why this knowledge doc is retired"),
+    },
+    required: ["path", "commit_message", "reason"],
+  },
+};
+
+const CODE_EVOLUTION_ONLY_TOOLS = new Set(["spawn_mind_task", "mind_task_status", "revert_module"]);
+
+/**
+ * The foreground surface:
+ * - Default (`allowCodeEvolution = true`): direct write/delete tools are only spliced in for a review turn or offline test.
+ * - Route A (`allowCodeEvolution = false`): hides `spawn_mind_task` / `mind_task_status` / `revert_module` and directly exposes
+ *   `propose_module` and `delete_module` for synchronous `knowledge/*.md` maintenance.
+ */
+export function brainToolsFor(allowDirectPropose: boolean, allowCodeEvolution = true): BrainToolSpec[] {
+  if (!allowCodeEvolution) {
+    const base = BRAIN_TOOLS.filter((tool) => !CODE_EVOLUTION_ONLY_TOOLS.has(tool.name));
+    return [...base.slice(0, 2), PROPOSE_KNOWLEDGE_TOOL, DELETE_KNOWLEDGE_TOOL, ...base.slice(2)];
+  }
   if (!allowDirectPropose) return [...BRAIN_TOOLS];
   return [...BRAIN_TOOLS.slice(0, 2), PROPOSE_TOOL, DELETE_TOOL, ...BRAIN_TOOLS.slice(2)];
 }
@@ -233,7 +276,8 @@ export async function executeBrainTool(
         return { ok: true, revision: note.revision, chars: note.content.length };
       }
       case "propose_module": {
-        if (deps.allowDirectPropose !== true) {
+        const directAllowed = deps.allowDirectPropose === true || deps.allowCodeEvolution === false;
+        if (!directAllowed) {
           return {
             ok: false,
             error: "前台不直接写模块：用 spawn_mind_task 把目标派给后台工程师，自己继续让角色行动。",
@@ -248,6 +292,9 @@ export async function executeBrainTool(
         return { ok: true, ...result };
       }
       case "spawn_mind_task": {
+        if (deps.allowCodeEvolution === false) {
+          return { ok: false, error: "code evolution is disabled (route A): only knowledge/*.md may be updated" };
+        }
         if (deps.mindTasks === undefined) return { ok: false, error: "后台编码队列还没有接上" };
         return deps.mindTasks.spawn({
           goal: requireString(args, "goal"),
@@ -256,6 +303,9 @@ export async function executeBrainTool(
         });
       }
       case "mind_task_status": {
+        if (deps.allowCodeEvolution === false) {
+          return { ok: false, error: "code evolution is disabled (route A): only knowledge/*.md may be updated" };
+        }
         if (deps.mindTasks === undefined) return { ok: false, error: "后台编码队列还没有接上" };
         return { ok: true, ...(deps.mindTasks.status() as Record<string, unknown>) };
       }
@@ -264,7 +314,8 @@ export async function executeBrainTool(
         return { ok: true, ...result };
       }
       case "delete_module": {
-        if (deps.allowDirectPropose !== true) {
+        const directAllowed = deps.allowDirectPropose === true || deps.allowCodeEvolution === false;
+        if (!directAllowed) {
           return {
             ok: false,
             error: "前台不直接删模块：用 spawn_mind_task 把清理目标派给后台工程师，自己继续让角色行动。",

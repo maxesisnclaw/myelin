@@ -11,7 +11,8 @@ export const PZ_WORLD_MANUAL = `《PZ 原语手册》
 
 - state：角色本体。name、x、y、z（格子坐标，x 向东、y 向南、z 是楼层）、bodyHealth（0 就是死了）、
   endurance、fatigue、hunger、thirst、pain、inventoryWeight、maxWeight、shoesCondition、roomName、
-  buildingId、isOutside、isAsleep、playerDead、equippedWeapon{name, condition, conditionMax}、
+  buildingId、buildingRooms[]（当前所在建筑的真实房间名列表，室外为空数组）、isOutside、isAsleep、playerDead、
+  equippedWeapon{name, condition, conditionMax}、
   injuries[]（part、bleeding、bleedingTime、deepWounded、deepWoundTime、bandaged、bandageLife、
   bandageDirty、infected、fractured、health）、nearestZombies[]（distance、x、y、knockedDown、
   targetsPlayer、prone）、helicopter{active}。
@@ -22,6 +23,8 @@ export const PZ_WORLD_MANUAL = `《PZ 原语手册》
 - doors：附近的门与窗。objectKey、type（door / window）、open、locked、barricaded、x、y、z。
 - containers：附近的容器。containerKey、x、y、z、distance、itemCount、items[]（id、name、fullType、weight）。
 - fences：附近的栅栏。objectKey、x、y、z、distance。
+- beds：附近 16 格内的床/沙发。beds[] 含 objectKey（可直接传给 sleep）、x、y、z、bedType（goodBed/averageBed/badBed）、inside、buildingDefId、distance。
+- fixtures：附近 8 格内的固定设施（水源与灯）。fixtures[] 含 kind（water/light_switch）、name、x、y、z、distance、state。
 - ui：当前游戏 UI 平面。paused（游戏是否暂停）、gameSpeed（0=暂停，1=正常倍速）、windows[]（每个可见顶层窗口含 windowId、className、title、text、closable、buttons[{index, internal, text, enabled}]）。
 - landmarks：周边值得跑一趟的地标（地图自带的区域合并出来的点）。id、kind、name、value、x、y、
   direction（方位词）、distance（直线格数）。默认给 600 格内最近的 12 个；每种 kind 先各自保留最近一个，

@@ -681,7 +681,10 @@ export class RuntimeLoop {
       this.flight.record("skill", `failed ${session.name}: ${step.error}`);
       this.emit({ type: "activeSkill", skill: null });
       this.noteFault(`skills/${session.name}.js`, new Error(step.error), 0);
-      this.wakeL2(`技能 ${session.name} 跑到一半出错停下了：${step.error}。看看源码哪里写错了。`);
+      const hint = this.mind.codeEvolutionAllowed
+        ? "看看源码哪里写错了。"
+        : "改用其他技能或直接用 call_syscall 应对当前现场。";
+      this.wakeL2(`技能 ${session.name} 跑到一半出错停下了：${step.error}。${hint}`);
       return;
     }
     if (step.kind === "done") {
@@ -771,7 +774,10 @@ export class RuntimeLoop {
     if (interval <= 0 || this.brain === null || this.thinking) return;
     if (this.skill !== null) return;
     if (this.clock() - this.lastWakeAt < interval) return;
-    this.wakeL2("有一会儿没做事了：看一眼现场，决定下一步做什么；改代码也行，继续跑也行。");
+    const prompt = this.mind.codeEvolutionAllowed
+      ? "有一会儿没做事了：看一眼现场，决定下一步做什么；改代码也行，继续跑也行。"
+      : "有一会儿没做事了：看一眼现场，决定下一步怎么行动。";
+    this.wakeL2(prompt);
   }
 
   /** A brand-new life: empty `mem`, an empty L2 head, and a wake that says which generation this is. */
@@ -813,6 +819,9 @@ export class RuntimeLoop {
     const modules = this.mind.listFiles().join("、");
     const flightLog = this.flight.snapshot(30_000, this.clock());
     const note = this.brain?.note.read() ?? { revision: 0, content: "" };
+    const closingLine = this.mind.codeEvolutionAllowed
+      ? "结合黑盒轨迹和遥测定位真正的根因，用 propose_module 提交改进，或用 delete_module 退役多余/过时的技能和无用库；如果现有逻辑已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。"
+      : "当前处于路线 A 模式（L1 肌肉代码已锁定，无需也不可修改 JS 模块）。请结合黑盒轨迹、遥测和本世活笔记总结真正的生存教训与战术失误，用 propose_module 更新跨世代攻略 knowledge/*.md（或用 delete_module 清理过时攻略文档）；如果现有攻略已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。";
     const rawTrigger = [
       `第 ${packet.generation} 代刚刚结束：${packet.cause}。活了约 ${Math.max(1, Math.round(packet.aliveMs / 60_000))} 分钟，撑到第 ${packet.gameDays} 天，击杀 ${packet.zombieKills} 只僵尸。`,
       "",
@@ -827,7 +836,7 @@ export class RuntimeLoop {
       "",
       `现有软仓模块：${modules === "" ? "（空）" : modules}。`,
       "",
-      "结合黑盒轨迹和遥测定位真正的根因，用 propose_module 提交改进，或用 delete_module 退役多余/过时的技能和无用库；如果现有逻辑已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。",
+      closingLine,
     ].join("\n");
     const { text: trigger, unseenIds } = this.prependChangelog(rawTrigger);
     this.thinking = true;
@@ -1008,7 +1017,7 @@ export class RuntimeLoop {
     }
     const reason = health.lastError ?? "unknown error";
     let rolledBack = false;
-    if (revertable) {
+    if (revertable && this.mind.codeEvolutionAllowed) {
       try {
         this.options.mind.revertFile(slot, `连续 ${limit} 次运行出错：${reason}`);
         health.healthy = true;
@@ -1025,7 +1034,10 @@ export class RuntimeLoop {
     if (now - lastWake >= 30_000) {
       this.faultWakeAt.set(slot, now);
       const outcome = rolledBack ? "已自动回滚到上一版" : "无法自动回滚，已暂时跳过";
-      this.wakeL2(`模块 ${slot} 连续 ${limit} 次运行抛错（${reason}），${outcome}。请读源码定位原因并派后台任务修复。`);
+      const followUp = this.mind.codeEvolutionAllowed
+        ? "请读源码定位原因并派后台任务修复。"
+        : "请改用其他技能或直接用 call_syscall 应对当前现场。";
+      this.wakeL2(`模块 ${slot} 连续 ${limit} 次运行抛错（${reason}），${outcome}。${followUp}`);
     }
   }
 

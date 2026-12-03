@@ -76,6 +76,8 @@ export interface MindRepoOptions {
   autoPush?: boolean;
   deployKeyPath?: string;
   branch?: string;
+  /** Route A scaffolding: when false, only knowledge/*.md may be proposed, deleted, or reverted. Defaults to true. */
+  allowCodeEvolution?: boolean;
   log?: (line: string) => void;
   onCommit?: (event: HudCommitEvent) => void;
   /** Full-load gate. Defaults to a sandbox smoke run over every module. */
@@ -106,6 +108,7 @@ export class MindRepo {
   readonly dir: string;
   private readonly options: MindRepoOptions;
   private readonly branch: string;
+  private readonly allowCodeEvolution: boolean;
   private readonly commitListeners = new Set<(event: HudCommitEvent) => void>();
   private currentSandbox: MindSandbox | null = null;
 
@@ -113,6 +116,11 @@ export class MindRepo {
     this.dir = resolve(options.dir);
     this.options = options;
     this.branch = options.branch ?? "main";
+    this.allowCodeEvolution = options.allowCodeEvolution !== false;
+  }
+
+  get codeEvolutionAllowed(): boolean {
+    return this.allowCodeEvolution;
   }
 
   get sandbox(): MindSandbox {
@@ -180,6 +188,9 @@ export class MindRepo {
   proposeChange(input: ProposeChangeInput): ProposeResult {
     const path = normalizeModulePath(input.path);
     const isDoc = isKnowledgePath(path);
+    if (!this.allowCodeEvolution && !isDoc) {
+      throw new MindRepoError("code evolution is disabled (route A): only knowledge/*.md may be updated");
+    }
     const tree = this.readTree();
     let existed: boolean;
     let validated: MindSandbox | null = null;
@@ -239,6 +250,9 @@ export class MindRepo {
 
   revertFile(relPath: string, reason: string): ProposeResult {
     const path = normalizeModulePath(relPath);
+    if (!this.allowCodeEvolution && !isKnowledgePath(path)) {
+      throw new MindRepoError("code evolution is disabled (route A): only knowledge/*.md may be updated");
+    }
     const history = this.git(["log", "--format=%H", "--", path])
       .split("\n")
       .map((line) => line.trim())
@@ -296,6 +310,9 @@ export class MindRepo {
   deleteFile(relPath: string, reason: string, message?: string): ProposeResult {
     const path = normalizeModulePath(relPath);
     const isDoc = isKnowledgePath(path);
+    if (!this.allowCodeEvolution && !isDoc) {
+      throw new MindRepoError("code evolution is disabled (route A): only knowledge/*.md may be updated");
+    }
     const kind = moduleKindOf(path);
     if (!isDoc && kind !== "skill" && kind !== "lib") {
       throw new MindRepoError(`cannot delete core module ${path}: only skills/*.js, lib/*.js and knowledge/*.md may be retired`);

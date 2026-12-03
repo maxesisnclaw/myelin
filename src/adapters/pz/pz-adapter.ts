@@ -49,6 +49,8 @@ const OBSERVATION_ROUTES = [
   ["doors", "/nearby/doors"],
   ["containers", "/containers"],
   ["fences", "/fences"],
+  ["beds", "/nearby/beds"],
+  ["fixtures", "/nearby/fixtures"],
   ["ui", "/ui/windows"],
 ] as const;
 
@@ -297,6 +299,12 @@ export const PZ_ENVIRONMENT_CHANGELOG: readonly EnvironmentChange[] = [
     at: "2026-12-03",
     summary:
       "Bridge 0.7.8 修复了 peel_retreat 在小房间或二楼无威胁时因无法拉出 3 格直线位移而永久踱步的死锁，并在 60Hz 导航层加入了中距离平滑绕怪（室外遇 1.6~5.5 格僵尸自动弧线避让）及 onThreat（evade / fight_single / stop）同帧无缝内联防卫与续走（nav_head / nav_goto 默认 evade，进屋/贴物默认 stop；持趁手武器赶路可传 onThreat: \"fight_single\" 顺手敲掉落单怪再续走）。",
+  },
+  {
+    id: "pz-route-a-079-2026-12-03",
+    at: "2026-12-03",
+    summary:
+      "Bridge 0.7.9 收回了导航默认自动甩怪（保留 1.6~5.5 格平滑侧偏绕怪与小房间 peel_retreat 脱锁），并在 state.buildingRooms 提供当前建筑真实房间列表；当前运行在路线 A 模式，L1 肌肉技能已固化，大脑请专注策略与 knowledge/*.md 经验沉淀。",
   },
 ];
 

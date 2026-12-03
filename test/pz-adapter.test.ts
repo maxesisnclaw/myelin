@@ -26,6 +26,8 @@ const observationRoutes = {
   "/containers": { ok: true, containers: [] },
   "/fences": { ok: true, fences: [] },
   "/ui/windows": { ok: true, paused: false, gameSpeed: 1, windows: [] },
+      "/nearby/beds": { ok: true, beds: [] },
+      "/nearby/fixtures": { ok: true, fixtures: [] },
 };
 
 describe("PzAdapter", () => {
@@ -35,13 +37,13 @@ describe("PzAdapter", () => {
 
     const snapshot = await adapter.raw();
 
-    expect(calls).toHaveLength(8);
+    expect(calls).toHaveLength(10);
     expect(snapshot.seq).toBe(42);
     expect((snapshot.data.state as { name: string }).name).toBe("Tester");
     expect(snapshot.data.doors).toEqual({ ok: true, doors: [] });
     expect(snapshot.data.ui).toEqual({ ok: true, paused: false, gameSpeed: 1, windows: [] });
     expect(Object.keys(snapshot.data).sort()).toEqual(
-      ["containers", "control", "doors", "fences", "inventory", "landmarks", "sectors", "state", "tick", "ui"].sort(),
+      ["beds", "containers", "control", "doors", "fences", "fixtures", "inventory", "landmarks", "sectors", "state", "tick", "ui"].sort(),
     );
     expect(snapshot.data.landmarks).toEqual([]);
   });

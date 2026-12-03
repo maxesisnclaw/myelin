@@ -86,6 +86,8 @@ export interface BrainOptions {
    * L2 hands every code goal to the background engineer instead; a turn can override this flag.
    */
   allowDirectPropose?: boolean;
+  /** Route A scaffolding: when false, L1 JS modules are locked and L2 focuses on gameplay + knowledge/*.md. Defaults to true. */
+  allowCodeEvolution?: boolean;
   clock?: () => number;
   /** This generation's living note; `file: null` is an in-memory page. */
   lifeNote?: LifeNotePort;
@@ -152,7 +154,42 @@ export const SET_FOCUS_TOOL: BrainToolSpec = {
 };
 
 /** The system prompt: the environment's primitive manual plus the soft-layer contract, and nothing else. */
-export function buildSystemPrompt(manual: string): string {
+export function buildSystemPrompt(manual: string, allowCodeEvolution = true): string {
+  if (!allowCodeEvolution) {
+    return [
+      "你是 Myelin 的慢思考层（大脑）：一个在实时世界里自主决策、专注玩好游戏的智能体。你的每一步都发生在观众眼前。",
+      "",
+      "## 世界原语手册",
+      "",
+      manual.trim(),
+      "",
+      "## 路线 A 运行模式（肌肉锁定、大脑专注决策）",
+      "",
+      "当前运行在路线 A 模式：L1 肌肉执行层（`lib/*`、`perception/*`、`reflex/*`、`skills/*`）已锁定，由工程侧保证可靠与物理安全底线。",
+      "你不需要也不可以修改任何 JS 模块，也没有后台编码工程师。请把全部注意力放在「玩好游戏本身」：",
+      "",
+      "- **制定宏观与战术决策**：根据现场、地标、时间与状态规划路线、搜刮、战斗、避险、补给与过夜节奏；",
+      "- **调用 L1 技能与原语**：用 `read_mind` 查看可用的 `skills/*.js` 与 `knowledge/*.md`；需要连贯肌肉动作时调 `run_skill`，急事或精细单步动作直接调 `call_syscall`；",
+      "- **维护本世活笔记**：用 `read_note` / `write_note` 维护这一世的 `life-note.md`（大目标、坐标、路线条件、据点、物资位置与长期备忘，整篇读、整篇写）；",
+      "- **沉淀跨世攻略**：用 `propose_module` 直接读写 `knowledge/*.md`（或用 `delete_module` 清理过时文档），把跨世代验证过的世界规律、踩坑记录和打法总结沉淀下来，供下一世继承。",
+      "",
+      "## 工具怎么用",
+      "",
+      "- `read_mind`：列出软仓中的 `skills/*.js` 与 `knowledge/*.md`，或读取其中任意文件了解技能参数与既有攻略。",
+      "- `inspect_raw`：摘要永远可能漏东西。要做单次轻查，按点路径下钻没有裁剪过的原始状态（例如 `state.injuries`、`inventory.items[0..5]`），查一眼就做决定，不要连着查十次。",
+      "- `read_note` / `write_note`：这一世的活笔记（`life-note.md`），只在上下文开头挂载一次；改完自己记住新版本，上下文换代时会以它为锚点。",
+      "- `propose_module` / `delete_module`：同步提交并更新 `knowledge/*.md` 跨世攻略（仅限 `knowledge/*.md`，不可修改 JS 文件）。",
+      "- `run_skill`：把一串连贯的物理执行动作交给已锁定的 L1 协程技能去跑，执行完毕或遇护栏打断时会来叫你。",
+      "- `call_syscall`：直接调用一个原子环境原语；持续移动/战斗类原语会立刻返回 `started`，受 4Hz 安全护栏保护，结束或被打断会叫你。",
+      "- `set_focus`：维护阶段性宏观主线：`title` 写跨区域或跨多步的阶段目标（不要写成眼前这一步的小动作，达成或转向再换），`note` 才写眼下正在做的具体这一步；`danmaku_reply` 用来回最近一条弹幕（`user` / `question` 从弹幕块里抄，`reply` 一句话，60 字以内）。",
+      "",
+      "## 写提交信息",
+      "",
+      "`commit_message` 是给直播间观众看的一句大白话中文：这次记下了什么经验、为什么。不要出现哈希、文件名、目录名、路径或任何内部术语。",
+      "",
+      "一次回合里可以连续调用多个工具：每次调用后你会拿到结果，再决定下一步。手上的事做完了就给一句话收尾。",
+    ].join("\n");
+  }
   return [
     "你是 Myelin 的慢思考层：一个在实时世界里替自己写动作的智能体。你的每一步都发生在观众眼前。",
     "",
@@ -210,10 +247,10 @@ export function buildSystemPrompt(manual: string): string {
 }
 
 /** The system prompt with this life's living note mounted as the first stable segment (once per context). */
-export function composeSystemPrompt(manual: string, note: LifeNoteState): string {
+export function composeSystemPrompt(manual: string, note: LifeNoteState, allowCodeEvolution = true): string {
   const body = note.content.trim();
   return [
-    buildSystemPrompt(manual),
+    buildSystemPrompt(manual, allowCodeEvolution),
     "",
     "## 本世活笔记（上下文锚点）",
     "",
@@ -246,6 +283,7 @@ function summarize(message: ChatMessage): string {
 
 export class Brain {
   private readonly options: BrainOptions;
+  private readonly allowCodeEvolution: boolean;
   private readonly clock: () => number;
   private readonly maxToolRounds: number;
   private readonly compactThreshold: number;
@@ -265,6 +303,7 @@ export class Brain {
 
   constructor(options: BrainOptions) {
     this.options = options;
+    this.allowCodeEvolution = options.allowCodeEvolution !== false;
     this.clock = options.clock ?? (() => Date.now());
     this.maxToolRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
     this.compactThreshold = options.compactThresholdTokens ?? DEFAULT_COMPACT_TOKENS;
@@ -317,7 +356,7 @@ export class Brain {
       initialState: {
         model,
         thinkingLevel: "off",
-        systemPrompt: composeSystemPrompt(options.manual, note),
+        systemPrompt: composeSystemPrompt(options.manual, note, this.allowCodeEvolution),
         tools: this.agentTools(options.allowDirectPropose ?? false),
       },
       streamFn,
@@ -423,7 +462,7 @@ export class Brain {
     const note = this.lifeNote.read();
     this.pendingQuestion = "";
     this.agent.state.messages = toPiMessages(
-      [{ role: "system", content: composeSystemPrompt(this.options.manual, note) }],
+      [{ role: "system", content: composeSystemPrompt(this.options.manual, note, this.allowCodeEvolution) }],
       this.currentTools(),
     );
   }
@@ -449,7 +488,7 @@ export class Brain {
   }
 
   private toolSpecs(allowDirectPropose: boolean): BrainToolSpec[] {
-    return [...brainToolsFor(allowDirectPropose), SET_FOCUS_TOOL];
+    return [...brainToolsFor(allowDirectPropose, this.allowCodeEvolution), SET_FOCUS_TOOL];
   }
 
   private currentTools(): Tool[] {
@@ -484,7 +523,8 @@ export class Brain {
     return executeBrainTool(name, args, {
       ...this.options.tools,
       lifeNote: this.lifeNote,
-      allowDirectPropose,
+      allowDirectPropose: allowDirectPropose || !this.allowCodeEvolution,
+      allowCodeEvolution: this.allowCodeEvolution,
       ...(this.turnSignal === null ? {} : { signal: this.turnSignal }),
     });
   }
@@ -563,7 +603,10 @@ export class Brain {
     if (!this.handoverRunner.hasPending) return;
     const applied = this.handoverRunner.applyReady(this.messages);
     if (applied === null || applied.discarded) return;
-    this.setMessages([{ role: "system", content: composeSystemPrompt(this.options.manual, applied.note) }, ...applied.body]);
+    this.setMessages([
+      { role: "system", content: composeSystemPrompt(this.options.manual, applied.note, this.allowCodeEvolution) },
+      ...applied.body,
+    ]);
   }
 
   private setMessages(messages: ChatMessage[]): void {
