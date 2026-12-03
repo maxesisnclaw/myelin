@@ -284,6 +284,12 @@ export const PZ_ENVIRONMENT_CHANGELOG: readonly EnvironmentChange[] = [
     summary:
       "raw.landmarks 改为按类别保底：默认视野扩到 600 格、最多 12 个，每种地标先各自保留最近的一个，剩下的名额才按距离补齐（结果仍按距离升序），消防局这类远一点的高价值地点不会再被多个同类近点挤掉；同时 L2 有了持久的本世活笔记 —— read_note 读全文、write_note 整篇重写，适合记录大目标、坐标、路线与通过条件、据点与备忘，后台会在窗口或首字延迟越线时自动无感换代并把笔记整理成新版。",
   },
+  {
+    id: "pz-physics-knowledge-reflex-reset-2026-12-03",
+    at: "2026-12-03",
+    summary:
+      "原语手册已补齐世界基础物理机制（步行快于普通僵尸且安静、奔跑噪音极大易引尸潮、绕建筑与进屋关门可断视线）及长期方向；软仓现已开放 knowledge/*.md 专门存放跨世代实战攻略与避坑心得；原先膨胀到 5,300 行、逢怪必开阔地全速狂奔引尸潮的 reflex/* 与 lib/flee.js 已复位回极简轻量安全种子（perception/view.js 与全部 skills/* 完整保留），请让反射保持短小只做瞬时兜底，把路线、甩怪与探索交回高层和技能。",
+  },
 ];
 
 export class PzAdapter implements EnvironmentAdapter {

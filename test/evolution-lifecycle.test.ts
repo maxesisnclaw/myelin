@@ -74,6 +74,34 @@ describe("MindRepo.deleteFile", () => {
     expect(() => repo.deleteFile("lib/needed.js", "try delete")).toThrow(/sandbox gate refused/);
     expect(existsSync(join(dir, "lib/needed.js"))).toBe(true);
   });
+
+  test("supports knowledge/*.md cross-generation docs without entering JS sandbox", () => {
+    const { dir, repo } = freshMindRepo();
+    const added = repo.proposeChange({
+      path: "knowledge/survival.md",
+      code: "# 实战心得\n- 平时步行，不要在街上狂奔引尸潮。\n",
+      message: "记下一条安静甩怪的实战心得",
+      reason: "cross-gen knowledge",
+    });
+    expect(added.kind).toBe("add");
+    expect(repo.listFiles()).toContain("knowledge/survival.md");
+    expect(repo.inspectPath("knowledge/survival.md").code).toContain("平时步行");
+
+    repo.proposeChange({
+      path: "knowledge/survival.md",
+      code: "# 实战心得\n- 绕建筑与进屋关门能断视线。\n",
+      message: "更新断视线心得",
+      reason: "update doc",
+    });
+    const reverted = repo.revertFile("knowledge/survival.md", "回退旧版");
+    expect(reverted.kind).toBe("revert");
+    expect(repo.inspectPath("knowledge/survival.md").code).toContain("平时步行");
+
+    const deleted = repo.deleteFile("knowledge/survival.md", "已合并", "清理旧攻略");
+    expect(deleted.kind).toBe("delete");
+    expect(repo.listFiles()).not.toContain("knowledge/survival.md");
+    expect(existsSync(join(dir, "knowledge/survival.md"))).toBe(false);
+  });
 });
 
 describe("EnvironmentChangelogStore & FlightRecorder in RuntimeLoop", () => {

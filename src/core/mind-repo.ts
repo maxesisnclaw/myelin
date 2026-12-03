@@ -18,6 +18,11 @@ import {
 const MIND_AUTHOR = { name: "myelin-mind", email: "claw@maxng.cc" };
 const MANIFEST_PATH = "manifest.json";
 const MODULE_DIRECTORIES = ["lib", "perception", "reflex", "skills"] as const;
+const KNOWLEDGE_DIR = "knowledge";
+
+function isKnowledgePath(path: string): boolean {
+  return /^knowledge\/[A-Za-z0-9_.-]+\.md$/.test(path) && !path.includes("..");
+}
 
 export class MindRepoError extends Error {
   constructor(message: string) {
@@ -86,8 +91,8 @@ function normalizeModulePath(rawPath: string): string {
   if (path.startsWith("/") || path.includes("..")) {
     throw new MindRepoError(`module path must stay inside the mind repository: ${rawPath}`);
   }
-  if (moduleKindOf(path) === null) {
-    throw new MindRepoError(`module path is outside lib/, perception/, reflex/ or skills/: ${rawPath}`);
+  if (moduleKindOf(path) === null && !isKnowledgePath(path)) {
+    throw new MindRepoError(`module path is outside lib/, perception/, reflex/, skills/ or knowledge/*.md: ${rawPath}`);
   }
   return path;
 }
@@ -151,7 +156,17 @@ export class MindRepo {
   }
 
   listFiles(): string[] {
-    return this.readTree().files.map((file) => file.path);
+    const jsFiles = this.readTree().files.map((file) => file.path);
+    const docs: string[] = [];
+    const knowledgeDir = join(this.dir, KNOWLEDGE_DIR);
+    if (existsSync(knowledgeDir)) {
+      for (const entry of readdirSync(knowledgeDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+        docs.push(`${KNOWLEDGE_DIR}/${entry.name}`);
+      }
+    }
+    docs.sort((left, right) => left.localeCompare(right));
+    return [...jsFiles, ...docs].sort((left, right) => left.localeCompare(right));
   }
 
   inspectPath(relPath: string): { path: string; code: string; manifest: MindModuleRecord | null } {
@@ -164,17 +179,28 @@ export class MindRepo {
 
   proposeChange(input: ProposeChangeInput): ProposeResult {
     const path = normalizeModulePath(input.path);
-    const kind = moduleKindOf(path)!;
-    const verdict = checkModuleStatic(input.code, kind);
-    if (!verdict.ok) throw new MindRepoError(`static gate refused ${path}: ${verdict.reasons.join("; ")}`);
-
+    const isDoc = isKnowledgePath(path);
     const tree = this.readTree();
-    const existed = tree.files.some((file) => file.path === path);
-    const files = tree.files.filter((file) => file.path !== path);
-    files.push({ path, code: input.code });
-    files.sort((left, right) => left.path.localeCompare(right.path));
+    let existed: boolean;
+    let validated: MindSandbox | null = null;
 
-    const validated = this.validateOrThrow(files, path);
+    if (isDoc) {
+      if (input.code.trim().length === 0) {
+        throw new MindRepoError(`knowledge doc ${path} must not be empty`);
+      }
+      existed = existsSync(join(this.dir, path));
+    } else {
+      const kind = moduleKindOf(path)!;
+      const verdict = checkModuleStatic(input.code, kind);
+      if (!verdict.ok) throw new MindRepoError(`static gate refused ${path}: ${verdict.reasons.join("; ")}`);
+
+      existed = tree.files.some((file) => file.path === path);
+      const files = tree.files.filter((file) => file.path !== path);
+      files.push({ path, code: input.code });
+      files.sort((left, right) => left.path.localeCompare(right.path));
+
+      validated = this.validateOrThrow(files, path);
+    }
 
     mkdirSync(dirname(join(this.dir, path)), { recursive: true });
     writeFileSync(join(this.dir, path), input.code, "utf8");
@@ -196,7 +222,7 @@ export class MindRepo {
     const shortSha = this.git(["rev-parse", "--short", "HEAD"]);
     const author = input.author ?? MIND_AUTHOR;
 
-    this.currentSandbox = validated;
+    if (validated !== null) this.currentSandbox = validated;
     this.pushInBackground(author);
 
     const event: HudCommitEvent = {
@@ -243,10 +269,12 @@ export class MindRepo {
     this.git(["add", "--all"]);
     this.commit(message);
 
-    const validated = this.validateOrThrow(tree.files, path);
+    if (!isKnowledgePath(path)) {
+      const validated = this.validateOrThrow(tree.files, path);
+      this.currentSandbox = validated;
+    }
     const sha = this.git(["rev-parse", "HEAD"]);
     const shortSha = this.git(["rev-parse", "--short", "HEAD"]);
-    this.currentSandbox = validated;
     this.pushInBackground(MIND_AUTHOR);
 
     const event: HudCommitEvent = {
@@ -267,9 +295,10 @@ export class MindRepo {
    */
   deleteFile(relPath: string, reason: string, message?: string): ProposeResult {
     const path = normalizeModulePath(relPath);
+    const isDoc = isKnowledgePath(path);
     const kind = moduleKindOf(path);
-    if (kind !== "skill" && kind !== "lib") {
-      throw new MindRepoError(`cannot delete core module ${path}: only skills/*.js and lib/*.js may be retired`);
+    if (!isDoc && kind !== "skill" && kind !== "lib") {
+      throw new MindRepoError(`cannot delete core module ${path}: only skills/*.js, lib/*.js and knowledge/*.md may be retired`);
     }
     const absolute = join(this.dir, path);
     if (!existsSync(absolute)) {
@@ -277,8 +306,11 @@ export class MindRepo {
     }
 
     const tree = this.readTree();
-    const remaining = tree.files.filter((file) => file.path !== path);
-    const validated = this.validateOrThrow(remaining, path);
+    let validated: MindSandbox | null = null;
+    if (!isDoc) {
+      const remaining = tree.files.filter((file) => file.path !== path);
+      validated = this.validateOrThrow(remaining, path);
+    }
 
     rmSync(absolute, { force: true });
     const manifest = tree.manifest;
@@ -291,7 +323,7 @@ export class MindRepo {
 
     const sha = this.git(["rev-parse", "HEAD"]);
     const shortSha = this.git(["rev-parse", "--short", "HEAD"]);
-    this.currentSandbox = validated;
+    if (validated !== null) this.currentSandbox = validated;
     this.pushInBackground(MIND_AUTHOR);
 
     const event: HudCommitEvent = {
