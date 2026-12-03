@@ -9,6 +9,7 @@
 import type { EnvironmentAdapter, HudCommitEvent, RawSnapshot, SyscallStatus } from "./adapter";
 import type { Brain, BrainTurnResult, FocusState, TokenUsage } from "./brain";
 import { EnvironmentChangelogStore, formatEnvironmentChanges } from "./env-changelog";
+import type { ContextMetrics } from "./context-handover";
 import { FlightRecorder } from "./flight-recorder";
 import { moduleKindOf, type MindSandbox } from "./sandbox";
 import { SkillStepDriver, asGuard } from "./stepper";
@@ -90,6 +91,8 @@ export interface RuntimeSnapshot {
   character: CharacterCard | null;
   generation: GenerationView | null;
   cost: CostWindow | null;
+  /** Real window use and rolling TTFT of the foreground L2, for `/status`. */
+  contextMetrics?: ContextMetrics | null;
 }
 
 export type RuntimeEvent =
@@ -430,6 +433,7 @@ export class RuntimeLoop {
       character: this.character(),
       generation: this.generation?.view() ?? null,
       cost: this.options.cost?.() ?? null,
+      contextMetrics: this.brain?.contextMetrics ?? null,
     };
   }
 
@@ -789,6 +793,7 @@ export class RuntimeLoop {
     if (brain === null) return null;
     const modules = this.mind.listFiles().join("、");
     const flightLog = this.flight.snapshot(30_000, this.clock());
+    const note = this.brain?.note.read() ?? { revision: 0, content: "" };
     const rawTrigger = [
       `第 ${packet.generation} 代刚刚结束：${packet.cause}。活了约 ${Math.max(1, Math.round(packet.aliveMs / 60_000))} 分钟，撑到第 ${packet.gameDays} 天，击杀 ${packet.zombieKills} 只僵尸。`,
       "",
@@ -797,6 +802,9 @@ export class RuntimeLoop {
       "",
       "这是本代最后 30 秒的黑盒轨迹（反射决策 / 技能流转 / 原语调用与报错）：",
       flightLog,
+      "",
+      `本世最终活笔记（第 ${note.revision} 版，${note.content.trim() === "" ? "这一世没有写" : "全文"}）：`,
+      note.content.trim() === "" ? "（空）" : note.content.trim(),
       "",
       `现有软仓模块：${modules === "" ? "（空）" : modules}。`,
       "",

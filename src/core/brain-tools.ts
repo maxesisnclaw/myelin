@@ -9,6 +9,7 @@
  */
 import type { EnvironmentAdapter, RawSnapshot } from "./adapter";
 import { inspectRaw } from "./inspect-raw";
+import type { LifeNotePort } from "./life-note";
 import type { MindRepo } from "./mind-repo";
 
 export interface BrainToolSpec {
@@ -31,6 +32,8 @@ export interface BrainToolDeps {
   /** The runtime's own dispatch: instant primitives run here, long ones are started and watched by the 4 Hz loop. */
   callSyscall?: (name: string, params: Record<string, unknown>) => Promise<unknown>;
   mindTasks?: MindTaskToolPort;
+  /** This generation's living note; the foreground reads and rewrites it, never a push/pop stack. */
+  lifeNote?: LifeNotePort;
   /** True only for a cross-generation review turn or an offline test; the foreground never writes code itself. */
   allowDirectPropose?: boolean;
   signal?: AbortSignal;
@@ -109,6 +112,22 @@ export const BRAIN_TOOLS: readonly BrainToolSpec[] = [
         reason: stringSchema("why the rollback is needed"),
       },
       required: ["path", "reason"],
+    },
+  },
+  {
+    name: "read_note",
+    description:
+      "Read this life's living note in full: one free-form Markdown page holding the long-term objective, coordinates, route conditions, safe spots and memos. Reading the note is free; read it when you are unsure what earlier you decided.",
+    parameters: { type: "object", properties: {} },
+  },
+  {
+    name: "write_note",
+    description:
+      "Replace this life's living note with the complete new Markdown page (not a diff, not a stack push). Keep it useful: objective, coordinates, route conditions, safe spots, supplies, memos. Old stale lines should be rewritten or dropped.",
+    parameters: {
+      type: "object",
+      properties: { content: stringSchema("the complete new Markdown page; this replaces the old one") },
+      required: ["content"],
     },
   },
   {
@@ -201,6 +220,17 @@ export async function executeBrainTool(
         const path = args.path;
         if (path === undefined || path === "") return { ok: true, files: deps.mind.listFiles() };
         return { ok: true, ...deps.mind.inspectPath(requireString(args, "path")) };
+      }
+      case "read_note": {
+        if (deps.lifeNote === undefined) return { ok: false, error: "这一世的活笔记还没有接上" };
+        const note = deps.lifeNote.read();
+        return { ok: true, revision: note.revision, content: note.content };
+      }
+      case "write_note": {
+        if (deps.lifeNote === undefined) return { ok: false, error: "这一世的活笔记还没有接上" };
+        const content = requireString(args, "content");
+        const note = deps.lifeNote.write(content);
+        return { ok: true, revision: note.revision, chars: note.content.length };
       }
       case "propose_module": {
         if (deps.allowDirectPropose !== true) {

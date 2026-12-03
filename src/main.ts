@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { PzAdapter } from "./adapters/pz/pz-adapter";
 import { Brain, type LlmConfig } from "./core/brain";
 import { EnvironmentChangelogStore } from "./core/env-changelog";
+import { LifeNote } from "./core/life-note";
 import { describeMindTaskResult, MindTaskRunner } from "./core/mind-task";
 import { MindRepo } from "./core/mind-repo";
 import { RuntimeLoop } from "./core/runtime-loop";
@@ -31,6 +32,11 @@ export interface MyelinConfig {
   bridgeUrl: string;
   objectsLuaPath: string | undefined;
   llm: LlmConfig;
+  /** The model's real context window and native output ceiling, never a shrunk convenience value. */
+  contextWindow: number;
+  maxOutputTokens: number;
+  /** When a context handover becomes desirable / forced, and how slow TTFT has to be to count. */
+  handover: { softContextRatio: number; hardContextRatio: number; ttftThresholdMs: number };
   mindRepo: string;
   deployKeyPath: string | undefined;
   autoPush: boolean;
@@ -107,10 +113,19 @@ export function loadConfig(base: Env = process.env): MyelinConfig {
   const env: Env = { ...dotenv, ...base };
   const repoRoot = resolve(import.meta.dir, "..");
   const priceConfig = loadPriceConfig((key) => env[key]);
+  const contextWindow = numberFrom(env, ["MYELIN_LLM_CONTEXT_WINDOW"], 1_000_000);
+  const maxOutputTokens = numberFrom(env, ["MYELIN_LLM_MAX_TOKENS", "PZ_LLM_MAX_OUTPUT_TOKENS"], 384_000);
   return {
     dataDir: resolve(text(env, ["MYELIN_DATA_DIR"], join(repoRoot, "data"))),
     bridgeUrl: text(env, ["MYELIN_BRIDGE_URL", "PZ_BRIDGE_URL"], "http://127.0.0.1:18799"),
     objectsLuaPath: text(env, ["MYELIN_OBJECTS_LUA"], "") || undefined,
+    contextWindow,
+    maxOutputTokens,
+    handover: {
+      softContextRatio: numberFrom(env, ["MYELIN_HANDOVER_SOFT_RATIO"], 0.2),
+      hardContextRatio: numberFrom(env, ["MYELIN_HANDOVER_HARD_RATIO"], 0.9),
+      ttftThresholdMs: numberFrom(env, ["MYELIN_HANDOVER_TTFT_MS"], 6_000),
+    },
     llm: {
       baseUrl: text(env, ["MYELIN_LLM_BASE_URL", "PZ_LLM_BASE_URL"], "https://api.openai.com/v1"),
       model: text(env, ["MYELIN_LLM_MODEL", "PZ_LLM_MODEL"], "gpt-4o-mini"),
@@ -119,10 +134,7 @@ export function loadConfig(base: Env = process.env): MyelinConfig {
         env.MYELIN_LLM_TEMPERATURE === undefined && env.PZ_LLM_TEMPERATURE === undefined
           ? undefined
           : numberFrom(env, ["MYELIN_LLM_TEMPERATURE", "PZ_LLM_TEMPERATURE"], 0.4),
-      maxTokens:
-        env.MYELIN_LLM_MAX_TOKENS === undefined && env.PZ_LLM_MAX_TOKENS === undefined
-          ? undefined
-          : numberFrom(env, ["MYELIN_LLM_MAX_TOKENS", "PZ_LLM_MAX_OUTPUT_TOKENS"], 0),
+      maxTokens: maxOutputTokens,
     },
     mindRepo: resolve(text(env, ["MYELIN_MIND_REPO", "MYELIN_MIND_DIR"], join(repoRoot, "../myelin-pz-mind"))),
     deployKeyPath: text(env, ["MYELIN_MIND_DEPLOY_KEY", "MYELIN_DEPLOY_KEY_PATH"], "") || undefined,
@@ -220,6 +232,7 @@ export function wire(config: MyelinConfig): Wiring {
   const healthCell: HealthCell = { value: null };
 
   const changelogStore = new EnvironmentChangelogStore(join(config.dataDir, "seen-env-changes.json"));
+  const lifeNote = new LifeNote({ file: join(config.dataDir, "life-note.md") });
 
   const runtime = new RuntimeLoop({
     adapter,
@@ -240,6 +253,8 @@ export function wire(config: MyelinConfig): Wiring {
     mind,
     llm: config.llm,
     manual: adapter.manual ?? "",
+    contextWindow: config.contextWindow,
+    maxOutputTokens: config.maxOutputTokens,
     situation: () => runtime.situationSnapshot(),
     latestRaw: () => runtime.latest,
     onUsage: (usage) => {
@@ -266,6 +281,14 @@ export function wire(config: MyelinConfig): Wiring {
   const brain = new Brain({
     llm: config.llm,
     manual: adapter.manual ?? "",
+    lifeNote,
+    contextWindow: config.contextWindow,
+    maxOutputTokens: config.maxOutputTokens,
+    handover: {
+      ...config.handover,
+      onEvent: (event) => logger.log("context_handover", event),
+    },
+    onLlmCall: (metrics) => logger.log("l2_metrics", { ...metrics }),
     tools: {
       adapter,
       mind,
@@ -279,7 +302,7 @@ export function wire(config: MyelinConfig): Wiring {
   brain.subscribe((event) => {
     if (event.type === "usageDelta") {
       tokens.record(config.llm.model, event.usage);
-      logger.log("l2_call", { usage: event.usage, cost24h: tokens.window().text });
+      logger.log("l2_call", { usage: event.usage, cost24h: tokens.window().text, contextMetrics: brain.contextMetrics });
     }
     if (event.type === "tool") logger.log("l2_tool", { name: event.name, ok: event.ok });
     if (event.type === "error") logger.log("l2_error", { error: event.error });
@@ -387,6 +410,7 @@ export function wire(config: MyelinConfig): Wiring {
           lastCommitAt: snapshot.commits[0]?.at ?? null,
         },
         cost24h: tokens.window(),
+        contextMetrics: brain.contextMetrics,
         maintainerPing: ping.status(),
         mindTasks: mindTasks.status(),
       };
@@ -424,6 +448,10 @@ async function check(): Promise<void> {
   const config = loadConfig();
   console.log(`bridge      ${config.bridgeUrl}`);
   console.log(`model       ${config.llm.model} @ ${config.llm.baseUrl}${config.llm.apiKey ? " (key loaded)" : " (no key)"}`);
+  console.log(`limits      window ${config.contextWindow} / max output ${config.maxOutputTokens}`);
+  console.log(
+    `handover    soft ${config.handover.softContextRatio} hard ${config.handover.hardContextRatio} ttft ${config.handover.ttftThresholdMs} ms`,
+  );
   console.log(`data        ${config.dataDir}`);
   console.log(`mind        ${config.mindRepo}`);
   console.log(`auto push   ${config.autoPush ? "on" : "off"}`);
@@ -461,6 +489,9 @@ async function run(): Promise<void> {
     generation: generation.generation,
     bridge: config.bridgeUrl,
     model: config.llm.model,
+    contextWindow: config.contextWindow,
+    maxOutputTokens: config.maxOutputTokens,
+    handover: config.handover,
     hud: `${config.host}:${config.port}`,
     obs: config.obs.url !== null,
     livehime: config.livehime.enabled,

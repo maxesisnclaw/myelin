@@ -278,6 +278,12 @@ export const PZ_ENVIRONMENT_CHANGELOG: readonly EnvironmentChange[] = [
     summary:
       "城镇地图数据（objects.lua）现已正确挂载，raw.landmarks 不再是空数组，会持续提供周边 400 格内的城镇地标（如超市、警局、学校、教堂、汽修/废车场、消防局等及其方位、距离与价值），可用于制定真正的跨区域宏观主线。",
   },
+  {
+    id: "pz-life-note-landmarks-2026-12-03",
+    at: "2026-12-03",
+    summary:
+      "raw.landmarks 改为按类别保底：默认视野扩到 600 格、最多 12 个，每种地标先各自保留最近的一个，剩下的名额才按距离补齐（结果仍按距离升序），消防局这类远一点的高价值地点不会再被多个同类近点挤掉；同时 L2 有了持久的本世活笔记 —— read_note 读全文、write_note 整篇重写，适合记录大目标、坐标、路线与通过条件、据点与备忘，后台会在窗口或首字延迟越线时自动无感换代并把笔记整理成新版。",
+  },
 ];
 
 export class PzAdapter implements EnvironmentAdapter {
@@ -330,8 +336,8 @@ export class PzAdapter implements EnvironmentAdapter {
     const control = asRecord(data.control);
     const seq = typeof control.frame === "number" ? control.frame : 0;
     return { t: Date.now(), seq, data: attachLandmarks(data, this.landmarkList(), {
-      limit: this.options.landmarkLimit ?? 6,
-      maxDist: this.options.landmarkMaxDist ?? 400,
+      limit: this.options.landmarkLimit ?? 12,
+      maxDist: this.options.landmarkMaxDist ?? 600,
     }) };
   }
 

@@ -158,18 +158,44 @@ export interface NearbyLandmark {
   direction: CompassWord;
 }
 
-/** The nearest landmarks of `landmarks` to `(x, y)`, nearest first: at most `limit`, nothing past `maxDist`. */
+/**
+ * The landmarks near the character, one guaranteed spot per kind and then the rest by distance.
+ *
+ * `limit` is small on purpose (the model reads this every turn), so a plain nearest-N cut would let three
+ * `Vegitation`-side clinics within 80 tiles push the only fire station 500 tiles away out of the list. Every kind
+ * therefore first takes its own nearest point; the remaining places are filled nearest-first, and the result is
+ * returned nearest-first.
+ */
 export function nearbyLandmarks(
   landmarks: readonly Landmark[],
   x: number,
   y: number,
   opts: { maxDist?: number; limit?: number } = {},
 ): NearbyLandmark[] {
-  const limit = Math.max(1, opts.limit ?? 6);
-  const maxDist = opts.maxDist ?? 400;
-  return landmarks
+  const limit = Math.max(1, opts.limit ?? 12);
+  const maxDist = opts.maxDist ?? 600;
+  const within = landmarks
     .map((landmark) => ({ landmark, distance: Math.hypot(landmark.x - x, landmark.y - y) }))
     .filter((entry) => entry.distance <= maxDist)
+    .sort((left, right) => left.distance - right.distance);
+
+  const chosen: typeof within = [];
+  const seenKinds = new Set<string>();
+  for (const entry of within) {
+    if (chosen.length >= limit) break;
+    if (seenKinds.has(entry.landmark.kind)) continue;
+    seenKinds.add(entry.landmark.kind);
+    chosen.push(entry);
+  }
+  const kept = new Set(chosen.map((entry) => entry.landmark.id));
+  for (const entry of within) {
+    if (chosen.length >= limit) break;
+    if (kept.has(entry.landmark.id)) continue;
+    kept.add(entry.landmark.id);
+    chosen.push(entry);
+  }
+
+  return chosen
     .sort((left, right) => left.distance - right.distance)
     .slice(0, limit)
     .map((entry) => ({

@@ -24,7 +24,8 @@ export const PZ_WORLD_MANUAL = `《PZ 原语手册》
 - fences：附近的栅栏。objectKey、x、y、z、distance。
 - ui：当前游戏 UI 平面。paused（游戏是否暂停）、gameSpeed（0=暂停，1=正常倍速）、windows[]（每个可见顶层窗口含 windowId、className、title、text、closable、buttons[{index, internal, text, enabled}]）。
 - landmarks：周边值得跑一趟的地标（地图自带的区域合并出来的点）。id、kind、name、value、x、y、
-  direction（方位词）、distance（直线格数）。
+  direction（方位词）、distance（直线格数）。默认给 600 格内最近的 12 个；每种 kind 先各自保留最近一个，
+  剩下的名额才按距离补齐，所以远一点的消防局、枪店这类地方不会被同类近点挤掉。
 - tick：这一帧的时间戳。
 
 二、原子 syscall（16 个）

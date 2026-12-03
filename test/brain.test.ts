@@ -38,6 +38,7 @@ interface Recorded {
   model: string;
   stream: boolean;
   tools: string[];
+  authorization: string | null;
 }
 
 function jsonResponse(payload: unknown): Response {
@@ -60,7 +61,14 @@ function recording(responses: Array<() => Response>): { seen: Recorded[]; fetch:
         stream: boolean;
         tools: Array<{ function: { name: string } }>;
       };
-      seen.push({ messages: body.messages, model: body.model, stream: body.stream, tools: body.tools.map((tool) => tool.function.name) });
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      seen.push({
+        messages: body.messages,
+        model: body.model,
+        stream: body.stream,
+        tools: body.tools.map((tool) => tool.function.name),
+        authorization: hdrs.authorization ?? hdrs.Authorization ?? null,
+      });
       const next = responses[Math.min(seen.length - 1, responses.length - 1)];
       return next ? next() : jsonResponse({ choices: [{ message: { content: "收到。" } }] });
     },
@@ -127,12 +135,15 @@ describe("Brain", () => {
     expect(result.toolCalls).toBe(2);
     expect(result.rounds).toBe(1);
     expect(mock.seen).toHaveLength(2);
+    expect(mock.seen[0]?.authorization).toBe("Bearer test-key");
     expect(mock.seen[0]?.tools).toEqual([
       "inspect_raw",
       "read_mind",
       "spawn_mind_task",
       "mind_task_status",
       "revert_module",
+      "read_note",
+      "write_note",
       "run_skill",
       "call_syscall",
       "set_focus",

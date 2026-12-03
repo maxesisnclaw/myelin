@@ -79,6 +79,32 @@ describe("compass and distance", () => {
     expect(compassFrom({ x: 0, y: 0 }, { x: -1, y: -10 })).toBe("北");
   });
 
+  test("every kind keeps its own nearest point, so a fire station is not squeezed out by nearer same-kind places", () => {
+    // three separate clinics (all > cluster reach apart), a police station, and one fire station 555 tiles out
+    const landmarks = extractLandmarks([
+      zone("Doctor", 10, 0),
+      zone("Pharmacy", 150, 0),
+      zone("Hospital", 300, 0),
+      zone("PoliceStation", 400, 0),
+      zone("FireDept", 550, 0),
+    ]);
+    const near = nearbyLandmarks(landmarks, 0, 0, { limit: 3, maxDist: 600 });
+    expect(near.map((entry) => entry.landmark.kind)).toEqual(["clinic", "police", "fire"]);
+    expect(near[2]?.landmark.name).toBe("消防局");
+    expect(near[0]!.distance).toBeLessThan(near[1]!.distance);
+    expect(near[1]!.distance).toBeLessThan(near[2]!.distance);
+  });
+
+  test("the defaults reach 600 tiles and keep at most 12, nearest first", () => {
+    const landmarks = extractLandmarks([
+      zone("FireDept", 590, 0),
+      zone("PoliceStation", 900, 0),
+    ]);
+    const near = nearbyLandmarks(landmarks, 0, 0);
+    expect(near.map((entry) => entry.landmark.kind)).toEqual(["fire"]);
+    expect(attachLandmarks({ state: { x: 0, y: 0 } }, landmarks).landmarks).toHaveLength(1);
+  });
+
   test("nearby landmarks are nearest first, limited and cut by reach", () => {
     const landmarks = extractLandmarks([zone("FireDept", 100, 100), zone("PoliceStation", 300, 100), zone("Doctor", 900, 900)]);
     const near = nearbyLandmarks(landmarks, 0, 0, { limit: 2, maxDist: 400 });

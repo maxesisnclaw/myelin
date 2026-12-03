@@ -433,6 +433,8 @@ describe("background mind task", () => {
     expect(runner.status().active?.goal).toBe("A");
     expect(runner.status().queued.map((entry) => entry.goal)).toEqual(["B", "C", "D"]);
 
+    // the pi-agent loop opens its first request on the next microtask, so give it one beat before releasing the gate
+    await Bun.sleep(20);
     gates.get("A")?.();
     await runner.whenIdle();
 

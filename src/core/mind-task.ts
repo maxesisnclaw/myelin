@@ -3,10 +3,23 @@
  * `MindTaskRunner`, gets an id back in the same millisecond, and keeps driving the body. The runner
  * owns a single-flight queue (one task at a time, at most three waiting), a clean small session per
  * task, and a tool surface that can only touch the mind repository — never the body.
+ *
+ * The model loop is pi-agent-core's `Agent` over a pi-ai stream function; one task is one short
+ * transcript of its own, and a flaky endpoint is retried with backoff before the task is given up.
  */
+import { Agent, type AgentEvent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
+import type { JsonValue } from "@earendil-works/pi-ai";
+import { contentText } from "@earendil-works/pi-ai";
 import type { RawSnapshot } from "./adapter";
-import type { BrainFetch, ChatMessage, LlmConfig, StreamResult, ToolCall } from "./brain";
-import { parseUsageDelta, readCompletion } from "./brain";
+import {
+  buildModel,
+  createOpenAIStreamFn,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  type BrainFetch,
+  type LlmConfig,
+  type ParsedUsage,
+} from "./pi-runtime";
 import type { MindRepo } from "./mind-repo";
 import { inspectRaw } from "./inspect-raw";
 
@@ -135,6 +148,13 @@ export const MIND_TASK_TOOLS: readonly MindTaskToolSpec[] = [
   },
 ];
 
+const MIND_TASK_TOOL_NAMES = new Set(MIND_TASK_TOOLS.map((tool) => tool.name));
+
+/** The one thing the engineer is told when it reaches for a tool it does not have. */
+export function noBodyRefusal(name: string): string {
+  return `后台工程师没有 ${name} 这个工具：只有 inspect_raw / read_mind / propose_module / revert_module / delete_module，身体由前台驾驶。`;
+}
+
 export interface MindTaskRunnerOptions {
   mind: MindRepo;
   llm: LlmConfig;
@@ -145,6 +165,8 @@ export interface MindTaskRunnerOptions {
   /** The raw frame, used only when no `situation` was supplied. */
   latestRaw?: () => RawSnapshot | null;
   fetchImpl?: BrainFetch;
+  /** A ready-made pi-ai stream function, for tests; production builds one over `fetchImpl`. */
+  streamFn?: StreamFn;
   onComplete?: (result: MindTaskResult) => void;
   /** One usage delta per model answer, for the 24 h ledger. */
   onUsage?: (usage: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
@@ -156,6 +178,9 @@ export interface MindTaskRunnerOptions {
   maxRequestRetries?: number;
   /** Initial backoff delay in ms before the first retry (default 1500). */
   retryBaseMs?: number;
+  /** The model's real window (default 1_000_000) and native output ceiling (default 384_000). */
+  contextWindow?: number;
+  maxOutputTokens?: number;
 }
 
 interface RunningTask {
@@ -176,33 +201,12 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function numberAt(source: Record<string, unknown>, ...keys: string[]): number {
-  for (const key of keys) {
-    const value = source[key];
-    if (typeof value === "number" && Number.isFinite(value)) return value;
-  }
-  return 0;
-}
-
 function requireString(args: Record<string, unknown>, key: string): string {
   const value = args[key];
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new Error(`tool argument "${key}" must be a non-empty string`);
   }
   return value;
-}
-
-function sleepMs(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function safeText(response: Response): Promise<string> {
-  try {
-    return await response.text();
-  } catch (error) {
-    return describe(error);
-  }
 }
 
 /** The engineer's system prompt: the world's manual plus the soft-layer contract, and nothing else. */
@@ -261,7 +265,8 @@ export function buildMindTaskTurn(request: MindTaskRequest, snapshot: string): s
 export class MindTaskRunner {
   private readonly options: MindTaskRunnerOptions;
   private readonly clock: () => number;
-  private readonly fetchImpl: BrainFetch;
+  private readonly streamFn: StreamFn;
+  private readonly model: ReturnType<typeof buildModel>;
   private readonly maxRounds: number;
   private readonly maxQueued: number;
   private readonly queue: RunningTask[] = [];
@@ -273,9 +278,24 @@ export class MindTaskRunner {
   constructor(options: MindTaskRunnerOptions) {
     this.options = options;
     this.clock = options.clock ?? (() => Date.now());
-    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.maxRounds = options.maxRounds ?? MIND_TASK_MAX_ROUNDS;
     this.maxQueued = options.maxQueued ?? MIND_TASK_MAX_QUEUED;
+    this.model = buildModel(options.llm, {
+      contextWindow: options.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+      maxOutputTokens: options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+    });
+    this.streamFn =
+      options.streamFn ??
+      createOpenAIStreamFn({
+        ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+        ...(options.llm.apiKey === undefined ? {} : { apiKey: options.llm.apiKey }),
+        ...(options.llm.headers === undefined ? {} : { headers: options.llm.headers }),
+        ...(options.llm.temperature === undefined ? {} : { temperature: options.llm.temperature }),
+        maxOutputTokens: options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        maxRetries: Math.max(0, options.maxRequestRetries ?? 3),
+        retryBaseMs: Math.max(0, options.retryBaseMs ?? 1500),
+        onUsage: (delta) => this.accountUsage(delta),
+      });
   }
 
   /** Hand one goal to the background. Returns at once: the caller keeps walking. */
@@ -379,47 +399,99 @@ export class MindTaskRunner {
       const snapshot = this.options.latestRaw?.() ?? null;
       if (snapshot === null) return "";
       return JSON.stringify(snapshot.data).slice(0, 4000);
-    } catch (error) {
+    } catch {
       return "";
     }
   }
 
-  private async run(task: RunningTask): Promise<void> {
-    const messages: ChatMessage[] = [
-      { role: "system", content: buildMindTaskPrompt(this.options.manual) },
-      { role: "user", content: buildMindTaskTurn(task.request, this.situationText()) },
-    ];
-    let summary = "";
-
-    try {
-      for (;;) {
-        const streamed = await this.chat(messages);
-        const assistant: ChatMessage = { role: "assistant", content: streamed.content.length > 0 ? streamed.content : null };
-        if (streamed.toolCalls.length > 0) assistant.tool_calls = streamed.toolCalls;
-        messages.push(assistant);
-        if (streamed.content.trim().length > 0) summary = streamed.content.trim();
-        if (streamed.toolCalls.length === 0) break;
-
-        for (const call of streamed.toolCalls) {
-          const result = this.runTool(call, task);
-          messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
-        }
-
-        task.rounds += 1;
-        if (task.rounds >= this.maxRounds) {
-          messages.push({
+  /** One task, one clean transcript: the manual, the goal, then whatever the engineer asks for. */
+  private createAgent(task: RunningTask): Agent {
+    let agent: Agent;
+    let closingSent = false;
+    const tools = MIND_TASK_TOOLS.map((spec) => this.agentTool(spec, task));
+    agent = new Agent({
+      initialState: {
+        model: this.model,
+        thinkingLevel: "off",
+        systemPrompt: buildMindTaskPrompt(this.options.manual),
+        tools,
+      },
+      streamFn: this.streamFn,
+      toolExecution: "sequential",
+      finishTurn: (turn) => {
+        if (turn.toolResults.length > 0) task.rounds += 1;
+        if (task.rounds >= this.maxRounds && !closingSent) {
+          closingSent = true;
+          agent.steer({
             role: "user",
             content: `[系统] 这一趟已经用满 ${this.maxRounds} 轮工具调用，先停下来，用一句话总结你改了什么、为什么。`,
+            timestamp: Date.now(),
           });
-          const closing = await this.chat(messages);
-          if (closing.content.trim().length > 0) summary = closing.content.trim();
-          break;
+          return { action: "continue" as const };
         }
+        if (task.rounds >= this.maxRounds) return { action: "end" as const };
+        return undefined;
+      },
+    });
+    return agent;
+  }
+
+  private async run(task: RunningTask): Promise<void> {
+    const agent = this.createAgent(task);
+    let summary = "";
+    let failure = "";
+    const unsubscribe = agent.subscribe((event) => {
+      this.normalizeBodyRefusal(event);
+      if (event.type !== "message_end") return;
+      const message = event.message;
+      if (message.role !== "assistant") return;
+      const text = contentText(message.content).trim();
+      if (text.length > 0) summary = text;
+      if (message.stopReason === "error" || message.stopReason === "aborted") {
+        failure = message.errorMessage ?? "the background model call failed";
       }
+    });
+
+    try {
+      await agent.prompt(buildMindTaskTurn(task.request, this.situationText()));
+      if (failure.length > 0) throw new Error(failure);
       this.finish(task, { status: "done", summary: summary === "" ? this.commitSummary(task) : summary });
     } catch (error) {
       this.finish(task, { status: "failed", summary, error: describe(error) });
+    } finally {
+      unsubscribe();
     }
+  }
+
+  /**
+   * The engineer has no body. pi only knows the tools it was given, so a call to anything else comes back as
+   * "tool not found"; replace that result, before the tool message is built, with the world's own refusal.
+   */
+  private normalizeBodyRefusal(event: AgentEvent): void {
+    if (event.type !== "tool_execution_end") return;
+    if (MIND_TASK_TOOL_NAMES.has(event.toolName)) return;
+    const result = event.result as { content?: unknown } | null;
+    if (result === null || typeof result !== "object") return;
+    result.content = [{ type: "text", text: JSON.stringify({ ok: false, error: noBodyRefusal(event.toolName) }) }];
+  }
+
+  private agentTool(spec: MindTaskToolSpec, task: RunningTask): AgentTool {
+    return {
+      name: spec.name,
+      label: spec.name,
+      description: spec.description,
+      parameters: spec.parameters,
+      execute: async (_id, params) => {
+        const args = asRecord(params) ?? {};
+        const result = this.runTool(spec.name, args, task);
+        const ok = asRecord(result)?.ok !== false;
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(result) ?? "null" }],
+          details: (result ?? null) as JsonValue,
+          ...(ok ? {} : { isError: true }),
+        };
+      },
+    };
   }
 
   private commitSummary(task: RunningTask): string {
@@ -428,17 +500,9 @@ export class MindTaskRunner {
     return `后台提交了 ${files}`;
   }
 
-  private runTool(call: ToolCall, task: RunningTask): unknown {
-    let args: Record<string, unknown> = {};
-    if (call.function.arguments.trim().length > 0) {
-      const parsed: unknown = JSON.parse(call.function.arguments);
-      const record = asRecord(parsed);
-      if (record === null) return { ok: false, error: "tool arguments must be a JSON object" };
-      args = record;
-    }
-
+  private runTool(name: string, args: Record<string, unknown>, task: RunningTask): unknown {
     try {
-      switch (call.function.name) {
+      switch (name) {
         case "inspect_raw": {
           const snapshot = this.options.latestRaw?.() ?? null;
           if (snapshot === null) return { ok: false, error: "no raw snapshot has been read yet" };
@@ -474,92 +538,14 @@ export class MindTaskRunner {
           return { ok: true, ...result };
         }
         default:
-          return {
-            ok: false,
-            error: `后台工程师没有 ${call.function.name} 这个工具：只有 inspect_raw / read_mind / propose_module / revert_module / delete_module，身体由前台驾驶。`,
-          };
+          return { ok: false, error: noBodyRefusal(name) };
       }
     } catch (error) {
       return { ok: false, error: describe(error) };
     }
   }
 
-  private async chat(messages: ChatMessage[]): Promise<StreamResult> {
-    const config = this.options.llm;
-    const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "text/event-stream",
-      ...(config.headers ?? {}),
-    };
-    if (config.apiKey !== undefined && config.apiKey.length > 0) headers.authorization = `Bearer ${config.apiKey}`;
-
-    const body: Record<string, unknown> = {
-      model: config.model,
-      messages,
-      tools: MIND_TASK_TOOLS.map((tool) => ({
-        type: "function",
-        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
-      })),
-      tool_choice: "auto",
-      stream: true,
-      stream_options: { include_usage: true },
-    };
-    if (config.temperature !== undefined) body.temperature = config.temperature;
-    if (config.maxTokens !== undefined) body.max_tokens = config.maxTokens;
-
-    const maxRetries = Math.max(0, this.options.maxRequestRetries ?? 3);
-    const retryBaseMs = Math.max(0, this.options.retryBaseMs ?? 1500);
-    let lastError: Error | null = null;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-      let response: Response;
-      try {
-        response = await this.fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body) });
-      } catch (error) {
-        lastError = new Error(`后台任务的模型端点连不上：${describe(error)}`);
-        if (attempt < maxRetries) {
-          await sleepMs(retryBaseMs * 2 ** attempt);
-          continue;
-        }
-        throw lastError;
-      }
-
-      if (!response.ok) {
-        const detail = await safeText(response);
-        const retryable = response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504;
-        lastError = new Error(`后台任务的模型返回 HTTP ${response.status}: ${detail.slice(0, 300)}`);
-        if (retryable && attempt < maxRetries) {
-          await sleepMs(retryBaseMs * 2 ** attempt);
-          continue;
-        }
-        throw lastError;
-      }
-
-      const usages: Array<Record<string, unknown>> = [];
-      try {
-        const result = await readCompletion(
-          response,
-          () => undefined,
-          (usage) => usages.push(usage),
-        );
-        for (const usage of usages) this.accountUsage(usage);
-        return result;
-      } catch (error) {
-        lastError = new Error(`后台任务的模型连接中途断开：${describe(error)}`);
-        if (attempt < maxRetries) {
-          await sleepMs(retryBaseMs * 2 ** attempt);
-          continue;
-        }
-        throw lastError;
-      }
-    }
-    throw lastError ?? new Error("后台任务的模型调用失败");
-  }
-
-  private accountUsage(raw: Record<string, unknown>): void {
-    const delta = parseUsageDelta(raw);
-    if (delta === null) return;
+  private accountUsage(delta: ParsedUsage): void {
     this.options.onUsage?.(delta);
   }
 }

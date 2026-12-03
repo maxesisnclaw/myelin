@@ -3,44 +3,40 @@
  * changes. Nothing here knows what a game is — it receives an adapter, a mind repository, and the
  * environment's own primitive manual, and composes one system prompt out of exactly those.
  *
- * The chat client is a plain OpenAI-compatible `/chat/completions` streaming call, so the engine is not
- * tied to a vendor. `fetchImpl` is injectable: the tests drive the whole loop offline with no network.
+ * The loop itself is pi-agent-core's `Agent` (streaming, tool execution, interruption, transcript state);
+ * the wire protocol is pi-ai's (OpenAI-compatible `/chat/completions`, adapted in `pi-runtime.ts`).
+ * `fetchImpl` and `streamFn` are both injectable: the tests drive the whole loop offline with no network.
+ *
+ * This life's living note is mounted once into the first stable segment of the context (the leading system
+ * prompt). Within one context generation it is never re-injected into `[现场]` messages; L2 reads and
+ * rewrites it through `read_note` / `write_note`. A background handover (`context-handover.ts`) replaces the
+ * context — and the anchor — at a safe turn boundary when the window or the latency says so.
  */
-import type { RawSnapshot } from "./adapter";
+import { Agent, type AgentEvent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, JsonValue, Tool } from "@earendil-works/pi-ai";
+import { contentText } from "@earendil-works/pi-ai";
 import { brainToolsFor, executeBrainTool, type BrainToolDeps, type BrainToolSpec } from "./brain-tools";
+import { ContextHandoverRunner, type ContextMetrics, type HandoverEvent } from "./context-handover";
+import { LifeNote, type LifeNotePort, type LifeNoteState } from "./life-note";
+import {
+  buildModel,
+  createOpenAIStreamFn,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  emptyUsage,
+  estimateTokens,
+  toChatMessages,
+  toPiMessages,
+  type BrainFetch,
+  type ChatMessage,
+  type LlmCallMetrics,
+  type LlmConfig,
+  type ParsedUsage,
+  type TokenUsage,
+} from "./pi-runtime";
 
-export type BrainFetch = (input: string, init?: RequestInit) => Promise<Response>;
-
-export interface LlmConfig {
-  baseUrl: string;
-  model: string;
-  apiKey?: string;
-  temperature?: number;
-  maxTokens?: number;
-  headers?: Record<string, string>;
-}
-
-export interface ToolCall {
-  id: string;
-  type: "function";
-  function: { name: string; arguments: string };
-}
-
-export interface ChatMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string | null;
-  tool_calls?: ToolCall[];
-  tool_call_id?: string;
-  name?: string;
-}
-
-export interface TokenUsage {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  calls: number;
-}
+export { estimateTokens, parseUsageDelta } from "./pi-runtime";
+export type { BrainFetch, ChatMessage, LlmConfig, TokenUsage, ToolCall } from "./pi-runtime";
 
 export interface FocusState {
   title: string;
@@ -58,12 +54,27 @@ export type BrainEvent =
   | { type: "reply"; text: string; user?: string; question?: string }
   | { type: "error"; error: string };
 
+export interface BrainHandoverOptions {
+  softContextRatio?: number;
+  hardContextRatio?: number;
+  ttftThresholdMs?: number;
+  sampleSize?: number;
+  minTtftSamples?: number;
+  cooldownRounds?: number;
+  maxTranscriptChars?: number;
+  onEvent?: (event: HandoverEvent) => void;
+}
+
 export interface BrainOptions {
   llm: LlmConfig;
   /** The adapter's own primitive manual, verbatim. */
   manual: string;
   tools: BrainToolDeps;
   fetchImpl?: BrainFetch;
+  /** A ready-made pi-ai stream function (tests inject one; production builds one from `fetchImpl`). */
+  streamFn?: StreamFn;
+  /** The stream function the background handover uses; defaults to a second copy of the foreground one. */
+  handoverStreamFn?: StreamFn;
   onEvent?: (event: BrainEvent) => void;
   /** Soft context ceiling in estimated tokens; the oldest messages are folded into one line above it. */
   compactThresholdTokens?: number;
@@ -76,6 +87,14 @@ export interface BrainOptions {
    */
   allowDirectPropose?: boolean;
   clock?: () => number;
+  /** This generation's living note; `file: null` is an in-memory page. */
+  lifeNote?: LifeNotePort;
+  /** The model's real window (default 1_000_000) and native output ceiling (default 384_000). */
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  handover?: BrainHandoverOptions;
+  /** One measured model call: prompt tokens, time to first token, duration. */
+  onLlmCall?: (metrics: LlmCallMetrics) => void;
 }
 
 export interface BrainTurnInput {
@@ -166,6 +185,9 @@ export function buildSystemPrompt(manual: string): string {
     "  别站在原地看别人写代码。",
     "- 摘要永远可能漏东西。要做单次轻查，用 `inspect_raw` 按路径下钻（例如 `state.injuries`、`inventory.items[0..5]`），",
     "  它读的是没有裁剪过的原始状态，数组可以写区间；查一眼就去做决定，不要连着查十次。",
+    "- `read_note` / `write_note`：这一世的活笔记，一篇自由 Markdown。大目标、坐标、路线与通过条件、据点、",
+    "  物资位置、长期备忘都写在这里——整篇读、整篇写（不是增量、不是压栈）。它只在上下文开头挂载一次，",
+    "  所以你改完要自己记住新版本；下一段上下文换代时会用它当锚点。",
     "- `spawn_mind_task` 的参数：`goal`（一段话说清要改什么、要达到什么效果）、`files`（可选，相关模块路径）、",
     "  `note`（可选，补充线索）。后台工程师手上有 `inspect_raw`、`read_mind`、`propose_module`、`revert_module`；",
     "  它通过门禁的提交会照常出现在直播画面上，结束时会自动来叫你。",
@@ -185,97 +207,130 @@ export function buildSystemPrompt(manual: string): string {
   ].join("\n");
 }
 
+/** The system prompt with this life's living note mounted as the first stable segment (once per context). */
+export function composeSystemPrompt(manual: string, note: LifeNoteState): string {
+  const body = note.content.trim();
+  return [
+    buildSystemPrompt(manual),
+    "",
+    "## 本世活笔记（上下文锚点）",
+    "",
+    `下面是你这一世的笔记全文（挂载时是第 ${note.revision} 版）。它只在这里出现一次，用来稳定前缀；`,
+    "要读最新版用 `read_note`，要改整篇用 `write_note`。",
+    "",
+    body.length > 0 ? body : "（还没有记录。大目标、坐标、路线条件、据点与备忘都写在这里。）",
+  ].join("\n");
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function numberAt(source: Record<string, unknown>, ...keys: string[]): number {
-  for (const key of keys) {
-    const value = source[key];
-    if (typeof value === "number" && Number.isFinite(value)) return value;
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function summarize(message: ChatMessage): string {
+  const content = typeof message.content === "string" ? message.content.replace(/\s+/g, " ").trim() : "";
+  if (message.role === "tool") {
+    const trimmed = content.length > 90 ? `${content.slice(0, 89)}…` : content;
+    return `工具结果 ${trimmed}`;
   }
-  return 0;
-}
-
-export interface ParsedUsage {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-}
-
-/**
- * Normalize one provider usage block into disjoint buckets (`input` = uncached input, `cacheRead` = cached input).
- * OpenAI/DeepSeek `prompt_tokens` includes cached tokens; Anthropic `input_tokens` already excludes them.
- */
-export function parseUsageDelta(raw: Record<string, unknown> | null): ParsedUsage | null {
-  if (raw === null) return null;
-  const details = asRecord(raw.prompt_tokens_details) ?? {};
-  const output = Math.max(0, numberAt(raw, "completion_tokens", "output_tokens"));
-  const cacheRead = Math.max(
-    0,
-    numberAt(details, "cached_tokens") || numberAt(raw, "cache_read_input_tokens", "prompt_cache_hit_tokens"),
-  );
-  const cacheWrite = Math.max(0, numberAt(raw, "cache_creation_input_tokens"));
-
-  let input: number;
-  if (typeof raw.prompt_tokens === "number" && Number.isFinite(raw.prompt_tokens)) {
-    const promptTotal = Math.max(0, raw.prompt_tokens);
-    const explicitMiss = raw.prompt_cache_miss_tokens;
-    input =
-      typeof explicitMiss === "number" && Number.isFinite(explicitMiss) && explicitMiss >= 0 && explicitMiss <= promptTotal
-        ? explicitMiss
-        : Math.max(0, promptTotal - cacheRead);
-  } else {
-    input = Math.max(0, numberAt(raw, "input_tokens"));
-  }
-
-  if (input + output + cacheRead + cacheWrite <= 0) return null;
-  return { input, output, cacheRead, cacheWrite };
-}
-
-function emptyUsage(): TokenUsage {
-  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 };
-}
-
-interface StreamChunk {
-  choices?: Array<{
-    delta?: { content?: string; tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }> };
-    finish_reason?: string | null;
-  }>;
-  usage?: Record<string, unknown> | null;
-}
-
-export interface StreamResult {
-  content: string;
-  toolCalls: ToolCall[];
+  const names = (message.tool_calls ?? []).map((call) => call.function.name).join("、");
+  if (names.length > 0) return `${content}（调用了 ${names}）`.trim();
+  const trimmed = content.length > 120 ? `${content.slice(0, 119)}…` : content;
+  return trimmed;
 }
 
 export class Brain {
   private readonly options: BrainOptions;
-  private readonly fetchImpl: BrainFetch;
   private readonly clock: () => number;
   private readonly maxToolRounds: number;
   private readonly compactThreshold: number;
   private readonly keepMessages: number;
   private readonly listeners = new Set<(event: BrainEvent) => void>();
-  private readonly history: ChatMessage[];
+  private readonly agent: Agent;
+  private readonly lifeNote: LifeNotePort;
+  private readonly handoverRunner: ContextHandoverRunner;
   private usage: TokenUsage = emptyUsage();
   private currentFocus: FocusState | null = null;
   private pendingQuestion = "";
+  private lastAssistant: AssistantMessage | null = null;
+  private lastContent = "";
+  private turnToolCalls = 0;
+  private turnRounds = 0;
+  private turnSignal: AbortSignal | null = null;
 
   constructor(options: BrainOptions) {
     this.options = options;
-    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.clock = options.clock ?? (() => Date.now());
     this.maxToolRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
     this.compactThreshold = options.compactThresholdTokens ?? DEFAULT_COMPACT_TOKENS;
     this.keepMessages = Math.max(2, options.keepMessages ?? DEFAULT_KEEP_MESSAGES);
-    this.history = [{ role: "system", content: buildSystemPrompt(options.manual) }];
+    this.lifeNote = options.lifeNote ?? new LifeNote({ file: null });
+
+    const contextWindow = options.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+    const maxOutputTokens = options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+    const model = buildModel(options.llm, { contextWindow, maxOutputTokens });
+    const baseStream = {
+      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+      ...(options.llm.apiKey === undefined ? {} : { apiKey: options.llm.apiKey }),
+      ...(options.llm.headers === undefined ? {} : { headers: options.llm.headers }),
+      ...(options.llm.temperature === undefined ? {} : { temperature: options.llm.temperature }),
+      maxOutputTokens,
+    };
+    const streamFn =
+      options.streamFn ??
+      createOpenAIStreamFn({
+        ...baseStream,
+        onUsage: (delta) => this.accountUsage(delta),
+        onMetrics: (metrics) => this.noteCall(metrics),
+      });
+    const handoverStreamFn =
+      options.handoverStreamFn ??
+      createOpenAIStreamFn({
+        ...baseStream,
+        onUsage: (delta) => this.accountUsage(delta),
+      });
+
+    this.handoverRunner = new ContextHandoverRunner({
+      contextWindow,
+      lifeNote: this.lifeNote,
+      model,
+      streamFn: handoverStreamFn,
+      ...(options.handover?.softContextRatio === undefined ? {} : { softContextRatio: options.handover.softContextRatio }),
+      ...(options.handover?.hardContextRatio === undefined ? {} : { hardContextRatio: options.handover.hardContextRatio }),
+      ...(options.handover?.ttftThresholdMs === undefined ? {} : { ttftThresholdMs: options.handover.ttftThresholdMs }),
+      ...(options.handover?.sampleSize === undefined ? {} : { sampleSize: options.handover.sampleSize }),
+      ...(options.handover?.minTtftSamples === undefined ? {} : { minTtftSamples: options.handover.minTtftSamples }),
+      ...(options.handover?.cooldownRounds === undefined ? {} : { cooldownRounds: options.handover.cooldownRounds }),
+      ...(options.handover?.maxTranscriptChars === undefined ? {} : { maxTranscriptChars: options.handover.maxTranscriptChars }),
+      ...(options.handover?.onEvent === undefined ? {} : { onEvent: options.handover.onEvent }),
+      onLlmCall: (metrics) => options.onLlmCall?.(metrics),
+      clock: this.clock,
+    });
+
+    const note = this.lifeNote.read();
+    this.agent = new Agent({
+      initialState: {
+        model,
+        thinkingLevel: "off",
+        systemPrompt: composeSystemPrompt(options.manual, note),
+        tools: this.agentTools(options.allowDirectPropose ?? false),
+      },
+      streamFn,
+      toolExecution: "sequential",
+      finishTurn: (turn) => {
+        if (turn.toolResults.length > 0) this.turnRounds += 1;
+        if (this.turnRounds >= this.maxToolRounds) return { action: "end" as const };
+        return undefined;
+      },
+    });
+    this.agent.subscribe((event) => this.handleEvent(event));
   }
 
-  get messages(): readonly ChatMessage[] {
-    return this.history;
+  get messages(): ChatMessage[] {
+    return toChatMessages(this.agent.state.messages);
   }
 
   get tokens(): TokenUsage {
@@ -284,6 +339,21 @@ export class Brain {
 
   get focus(): FocusState | null {
     return this.currentFocus;
+  }
+
+  /** The living note this generation keeps; the runtime reads it for a review turn. */
+  get note(): LifeNotePort {
+    return this.lifeNote;
+  }
+
+  /** Real window / latency numbers for `runtime.jsonl` and `/status`. */
+  get contextMetrics(): ContextMetrics {
+    return this.handoverRunner.metrics();
+  }
+
+  /** Resolves when a background handover pass (if one is out) has finished. */
+  async whenHandoverSettled(): Promise<void> {
+    await this.handoverRunner.whenSettled();
   }
 
   subscribe(listener: (event: BrainEvent) => void): () => void {
@@ -300,54 +370,55 @@ export class Brain {
     overrides: { allowDirectPropose?: boolean } = {},
   ): Promise<BrainTurnResult> {
     const turnSignal = signal ?? new AbortController().signal;
-    const allowDirectPropose = overrides.allowDirectPropose ?? this.options.allowDirectPropose ?? false;
-    this.history.push({ role: "user", content: `${input.trigger}\n\n[现场] ${input.situation}`.trim() });
-
-    let rounds = 0;
-    let toolCalls = 0;
-    let content = "";
-
-    for (;;) {
-      if (turnSignal.aborted) return { content, toolCalls, rounds, usage: this.tokens, aborted: true };
-      this.compactIfNeeded();
-
-      const streamed = await this.chat(turnSignal, allowDirectPropose);
-      const assistant: ChatMessage = { role: "assistant", content: streamed.content.length > 0 ? streamed.content : null };
-      if (streamed.toolCalls.length > 0) assistant.tool_calls = streamed.toolCalls;
-      this.history.push(assistant);
-
-      if (streamed.content.trim().length > 0) {
-        content = streamed.content.trim();
-        this.emit({ type: "content", text: content });
-      }
-
-      if (streamed.toolCalls.length === 0) {
-        return { content, toolCalls, rounds, usage: this.tokens, aborted: false };
-      }
-
-      toolCalls += streamed.toolCalls.length;
-      for (const call of streamed.toolCalls) {
-        if (turnSignal.aborted) return { content, toolCalls, rounds, usage: this.tokens, aborted: true };
-        await this.runTool(call, turnSignal, allowDirectPropose);
-      }
-
-      rounds += 1;
-      if (rounds >= this.maxToolRounds) {
-        this.history.push({
-          role: "user",
-          content: `[系统] 这一回合已经连续调用了 ${rounds} 轮工具，先停下来，用一句话说清现在的状态。`,
-        });
-        return { content, toolCalls, rounds, usage: this.tokens, aborted: false };
-      }
+    if (turnSignal.aborted) {
+      return { content: "", toolCalls: 0, rounds: 0, usage: this.tokens, aborted: true };
     }
+
+    // the idle turn boundary: a finished background handover switches context here, before anything moves
+    this.applyPendingHandover();
+    this.compactIfNeeded();
+
+    const allowDirectPropose = overrides.allowDirectPropose ?? this.options.allowDirectPropose ?? false;
+    this.agent.state.tools = this.agentTools(allowDirectPropose);
+    this.beginTurn(turnSignal);
+
+    const onAbort = (): void => this.agent.abort();
+    turnSignal.addEventListener("abort", onAbort, { once: true });
+    try {
+      await this.agent.prompt(`${input.trigger}\n\n[现场] ${input.situation}`.trim());
+    } catch (error) {
+      this.emit({ type: "error", error: describe(error) });
+      throw new BrainError(describe(error));
+    } finally {
+      turnSignal.removeEventListener("abort", onAbort);
+      this.endTurn();
+    }
+
+    const last = this.lastAssistant;
+    if (turnSignal.aborted || last?.stopReason === "aborted") {
+      return { content: this.lastContent, toolCalls: this.turnToolCalls, rounds: this.turnRounds, usage: this.tokens, aborted: true };
+    }
+    if (last !== null && last.stopReason === "error") {
+      throw new BrainError(last.errorMessage ?? "the model call failed");
+    }
+    return {
+      content: this.lastContent,
+      toolCalls: this.turnToolCalls,
+      rounds: this.turnRounds,
+      usage: this.tokens,
+      aborted: false,
+    };
   }
 
-  /** A new generation starts with an empty head: the system prompt and the focus survive, nothing else. */
+  /** A new generation starts with an empty head and a blank living note: the system prompt and the focus survive. */
   resetHistory(): void {
-    const system = this.history[0];
-    if (system === undefined) return;
-    this.history.length = 0;
-    this.history.push(system);
+    this.lifeNote.clear();
+    const note = this.lifeNote.read();
+    this.pendingQuestion = "";
+    this.agent.state.messages = toPiMessages(
+      [{ role: "system", content: composeSystemPrompt(this.options.manual, note) }],
+      this.currentTools(),
+    );
   }
 
   /** A human (or the HUD) said something: it becomes the next turn's trigger and the danmaku question. */
@@ -356,38 +427,59 @@ export class Brain {
     return this.runOnce({ trigger: `观众发来一条指令：${text.trim()}`, situation }, signal);
   }
 
+  private beginTurn(signal: AbortSignal): void {
+    this.turnSignal = signal;
+    this.lastAssistant = null;
+    this.lastContent = "";
+    this.turnToolCalls = 0;
+    this.turnRounds = 0;
+  }
+
+  private endTurn(): void {
+    this.turnSignal = null;
+    this.handoverRunner.noteRound();
+    this.handoverRunner.maybeStart(this.messages);
+  }
+
   private toolSpecs(allowDirectPropose: boolean): BrainToolSpec[] {
     return [...brainToolsFor(allowDirectPropose), SET_FOCUS_TOOL];
   }
 
-  private async runTool(call: ToolCall, signal: AbortSignal, allowDirectPropose: boolean): Promise<void> {
-    let args: Record<string, unknown> = {};
-    if (call.function.arguments.trim().length > 0) {
-      try {
-        const parsed: unknown = JSON.parse(call.function.arguments);
-        const record = asRecord(parsed);
-        if (record === null) throw new BrainError("tool arguments must be a JSON object");
-        args = record;
-      } catch (error) {
-        this.history.push({
-          role: "tool",
-          tool_call_id: call.id,
-          content: JSON.stringify({ ok: false, error: `tool arguments were not valid JSON: ${describe(error)}` }),
-        });
-        this.emit({ type: "tool", name: call.function.name, ok: false });
-        return;
-      }
-    }
+  private currentTools(): Tool[] {
+    return this.agent.state.tools.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    }));
+  }
 
-    let result: unknown;
-    if (call.function.name === "set_focus") {
-      result = this.applyFocus(args);
-    } else {
-      result = await executeBrainTool(call.function.name, args, { ...this.options.tools, signal, allowDirectPropose });
-    }
-    const ok = asRecord(result)?.ok !== false;
-    this.emit({ type: "tool", name: call.function.name, ok });
-    this.history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
+  private agentTools(allowDirectPropose: boolean): AgentTool[] {
+    return this.toolSpecs(allowDirectPropose).map((spec) => ({
+      name: spec.name,
+      label: spec.name,
+      description: spec.description,
+      parameters: spec.parameters,
+      execute: async (_id, params) => {
+        const args = asRecord(params) ?? {};
+        const result = await this.runToolCall(spec.name, args, allowDirectPropose);
+        const ok = asRecord(result)?.ok !== false;
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(result) ?? "null" }],
+          details: (result ?? null) as JsonValue,
+          ...(ok ? {} : { isError: true }),
+        };
+      },
+    }));
+  }
+
+  private async runToolCall(name: string, args: Record<string, unknown>, allowDirectPropose: boolean): Promise<unknown> {
+    if (name === "set_focus") return this.applyFocus(args);
+    return executeBrainTool(name, args, {
+      ...this.options.tools,
+      lifeNote: this.lifeNote,
+      allowDirectPropose,
+      ...(this.turnSignal === null ? {} : { signal: this.turnSignal }),
+    });
   }
 
   private applyFocus(args: Record<string, unknown>): Record<string, unknown> {
@@ -423,53 +515,32 @@ export class Brain {
     return question;
   }
 
-  private async chat(signal: AbortSignal, allowDirectPropose: boolean): Promise<StreamResult> {
-    const config = this.options.llm;
-    const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "text/event-stream",
-      ...(config.headers ?? {}),
-    };
-    if (config.apiKey !== undefined && config.apiKey.length > 0) headers.authorization = `Bearer ${config.apiKey}`;
-
-    const body: Record<string, unknown> = {
-      model: config.model,
-      messages: this.history,
-      tools: this.toolSpecs(allowDirectPropose).map((tool) => ({
-        type: "function",
-        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
-      })),
-      tool_choice: "auto",
-      stream: true,
-      stream_options: { include_usage: true },
-    };
-    if (config.temperature !== undefined) body.temperature = config.temperature;
-    if (config.maxTokens !== undefined) body.max_tokens = config.maxTokens;
-
-    let response: Response;
-    try {
-      response = await this.fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal });
-    } catch (error) {
-      throw new BrainError(`the model endpoint could not be reached: ${describe(error)}`);
+  private handleEvent(event: AgentEvent): void {
+    if (event.type === "message_end") {
+      const message = event.message;
+      if (message.role !== "assistant") return;
+      this.lastAssistant = message;
+      const text = contentText(message.content).trim();
+      if (text.length > 0) {
+        this.lastContent = text;
+        this.emit({ type: "content", text });
+      }
+      return;
     }
-    this.usage.calls += 1;
-    if (!response.ok) {
-      const detail = await safeText(response);
-      throw new BrainError(`the model answered HTTP ${response.status}: ${detail.slice(0, 300)}`);
+    if (event.type === "tool_execution_end") {
+      this.turnToolCalls += 1;
+      this.emit({ type: "tool", name: event.toolName, ok: event.isError !== true });
     }
-    const streamed = await readCompletion(
-      response,
-      (delta) => this.emit({ type: "content", text: delta }),
-      (usage) => this.accountUsage(usage),
-    );
-    this.emit({ type: "usage", usage: this.tokens });
-    return { content: streamed.content, toolCalls: streamed.toolCalls };
   }
 
-  private accountUsage(raw: Record<string, unknown> | null): void {
-    const delta = parseUsageDelta(raw);
-    if (delta === null) return;
+  private noteCall(metrics: LlmCallMetrics): void {
+    this.usage.calls += 1;
+    this.handoverRunner.recordCall({ promptTokens: metrics.promptTokens, ttftMs: metrics.ttftMs });
+    this.options.onLlmCall?.(metrics);
+    this.emit({ type: "usage", usage: this.tokens });
+  }
+
+  private accountUsage(delta: ParsedUsage): void {
     this.usage.input += delta.input;
     this.usage.output += delta.output;
     this.usage.cacheRead += delta.cacheRead;
@@ -477,14 +548,31 @@ export class Brain {
     this.emit({ type: "usageDelta", usage: delta });
   }
 
+  /**
+   * The safe point: a finished background draft becomes the new context, or is dropped when the foreground
+   * rewrote the note in the meantime. The anchor is rebuilt from the newest note, never from a stale draft.
+   */
+  private applyPendingHandover(): void {
+    if (!this.handoverRunner.hasPending) return;
+    const applied = this.handoverRunner.applyReady(this.messages);
+    if (applied === null || applied.discarded) return;
+    this.setMessages([{ role: "system", content: composeSystemPrompt(this.options.manual, applied.note) }, ...applied.body]);
+  }
+
+  private setMessages(messages: ChatMessage[]): void {
+    this.agent.state.messages = toPiMessages(messages, this.currentTools());
+  }
+
   /** Fold everything older than the newest `keepMessages` into one summary line. Synchronous and lossless enough. */
   compactIfNeeded(): void {
-    if (estimateTokens(this.history) <= this.compactThreshold) return;
-    if (this.history.length <= this.keepMessages + 1) return;
-    const system = this.history[0];
-    if (system === undefined) return;
-    const rest = this.history.slice(1);
+    const history = this.messages;
+    if (estimateTokens(history) <= this.compactThreshold) return;
+    if (history.length <= this.keepMessages + 1) return;
+    const system = history[0];
+    if (system === undefined || system.role !== "system") return;
+    const rest = history.slice(1);
     const cut = rest.length - this.keepMessages;
+    if (cut <= 0) return;
     const older = rest.slice(0, cut);
     const kept = rest.slice(cut);
     const lines: string[] = ["[更早的对话已压缩，只保留要点]"];
@@ -492,154 +580,11 @@ export class Brain {
       const line = summarize(message);
       if (line.length > 0) lines.push(`- ${line}`);
     }
-    this.history.length = 0;
-    this.history.push(system, { role: "user", content: lines.join("\n") }, ...kept);
+    this.setMessages([system, { role: "user", content: lines.join("\n") }, ...kept]);
   }
 
   private emit(event: BrainEvent): void {
     this.options.onEvent?.(event);
     for (const listener of this.listeners) listener(event);
   }
-}
-
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-async function safeText(response: Response): Promise<string> {
-  try {
-    return await response.text();
-  } catch (error) {
-    return describe(error);
-  }
-}
-
-function summarize(message: ChatMessage): string {
-  const content = typeof message.content === "string" ? message.content.replace(/\s+/g, " ").trim() : "";
-  if (message.role === "tool") {
-    const trimmed = content.length > 90 ? `${content.slice(0, 89)}…` : content;
-    return `工具结果 ${trimmed}`;
-  }
-  const names = (message.tool_calls ?? []).map((call) => call.function.name).join("、");
-  if (names.length > 0) return `${content}（调用了 ${names}）`.trim();
-  const trimmed = content.length > 120 ? `${content.slice(0, 119)}…` : content;
-  return trimmed;
-}
-
-/** Rough token estimate: CJK is about one token per character, Latin about one per four. */
-export function estimateTokens(messages: readonly ChatMessage[]): number {
-  let total = 0;
-  for (const message of messages) {
-    const text = message.content ?? "";
-    const cjk = (text.match(/[\u3400-\u9fff]/g) ?? []).length;
-    total += cjk + Math.ceil((text.length - cjk) / 4);
-    for (const call of message.tool_calls ?? []) total += Math.ceil(call.function.arguments.length / 4);
-  }
-  return total;
-}
-
-function readUsageFrom(chunk: StreamChunk): Record<string, unknown> | null {
-  return asRecord(chunk.usage);
-}
-
-export async function readCompletion(
-  response: Response,
-  onDelta: (text: string) => void,
-  onUsage: (usage: Record<string, unknown>) => void,
-): Promise<StreamResult> {
-  let content = "";
-  const calls = new Map<number, ToolCall>();
-  const append = (chunk: StreamChunk): void => {
-    const usage = readUsageFrom(chunk);
-    if (usage !== null) onUsage(usage);
-    const choice = chunk.choices?.[0];
-    const delta = choice?.delta;
-    if (delta !== undefined) {
-      if (typeof delta.content === "string" && delta.content.length > 0) {
-        content += delta.content;
-        onDelta(delta.content);
-      }
-      for (const piece of delta.tool_calls ?? []) {
-        const index = typeof piece.index === "number" ? piece.index : 0;
-        const existing = calls.get(index) ?? { id: "", type: "function", function: { name: "", arguments: "" } };
-        if (typeof piece.id === "string" && piece.id.length > 0) existing.id = piece.id;
-        if (typeof piece.function?.name === "string" && piece.function.name.length > 0) existing.function.name += piece.function.name;
-        if (typeof piece.function?.arguments === "string") existing.function.arguments += piece.function.arguments;
-        calls.set(index, existing);
-      }
-    }
-  };
-
-  const contentType = response.headers.get("content-type") ?? "";
-  if (response.body === null || contentType.includes("application/json")) {
-    const payload = asRecord(JSON.parse(await response.text()));
-    if (payload !== null) {
-      const choice = Array.isArray(payload.choices) ? asRecord(payload.choices[0]) : null;
-      const message = choice === null ? null : asRecord(choice.message);
-      if (message !== null) {
-        if (typeof message.content === "string") content = message.content;
-        for (const [index, rawCall] of (Array.isArray(message.tool_calls) ? message.tool_calls : []).entries()) {
-          const record = asRecord(rawCall);
-          const fn = record === null ? null : asRecord(record.function);
-          if (record === null || fn === null) continue;
-          calls.set(index, {
-            id: typeof record.id === "string" ? record.id : `call_${index}`,
-            type: "function",
-            function: {
-              name: typeof fn.name === "string" ? fn.name : "",
-              arguments: typeof fn.arguments === "string" ? fn.arguments : "",
-            },
-          });
-        }
-      }
-    }
-    const body = asRecord(payload === null ? null : payload.usage);
-    if (body !== null) onUsage(body);
-    return { content, toolCalls: sortCalls(calls) };
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let streamEnded = false;
-  try {
-    while (!streamEnded) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let newline = buffer.indexOf("\n");
-      while (newline >= 0) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        newline = buffer.indexOf("\n");
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice("data:".length).trim();
-        if (payload === "[DONE]") {
-          streamEnded = true;
-          break;
-        }
-        if (payload.length === 0) continue;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(payload);
-        } catch (error) {
-          continue;
-        }
-        const chunk = asRecord(parsed);
-        if (chunk === null) continue;
-        append(chunk as StreamChunk);
-      }
-    }
-  } finally {
-    try {
-      await reader.cancel();
-    } catch (error) {
-      // the stream is already closed; nothing to do
-    }
-  }
-  return { content, toolCalls: sortCalls(calls) };
-}
-
-function sortCalls(calls: Map<number, ToolCall>): ToolCall[] {
-  return [...calls.entries()].sort((left, right) => left[0] - right[0]).map((entry) => entry[1]);
 }
