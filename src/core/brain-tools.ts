@@ -66,7 +66,8 @@ const PROPOSE_TOOL: BrainToolSpec = {
 export const BRAIN_TOOLS: readonly BrainToolSpec[] = [
   {
     name: "inspect_raw",
-    description: "One quick drill into the raw state by dot path and array index, e.g. body.injuries, inventory.items[0..5].",
+    description:
+      "Drill into raw state ONLY for full container item lists (e.g. containers.containers[0]) or full inventory details (inventory.items). Do NOT query basic fields already inlined every turn in [现场] (state.x, state.y, state.isOutside, state.roomName, state.nearestZombies, state.injuries, state.currentActions, state.isAsleep, doors.doors, sectors).",
     parameters: {
       type: "object",
       properties: { path: stringSchema("dot path with optional [index] or [from..to] segments; empty for top-level keys") },

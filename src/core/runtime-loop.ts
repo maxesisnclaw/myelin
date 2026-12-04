@@ -249,6 +249,7 @@ export class RuntimeLoop {
   private brainPending: Promise<void> | null = null;
   private queuedWake: string | null = null;
   private lastWakeAt = 0;
+  private currentTurnStartedAt = 0;
 
   private lastRaw: RawSnapshot | null = null;
   private view: ViewFrame | null = null;
@@ -473,9 +474,14 @@ export class RuntimeLoop {
     const brain = this.brain;
     if (brain === null) return null;
     const { text, unseenIds } = this.prependChangelog(trigger);
-    const result = await brain.runOnce({ trigger: text, situation: this.situationText() });
-    if (unseenIds.length > 0 && !result.aborted) this.changelogStore?.markSeen(unseenIds);
-    return result;
+    this.currentTurnStartedAt = this.clock();
+    try {
+      const result = await brain.runOnce({ trigger: text, situation: this.situationText() });
+      if (unseenIds.length > 0 && !result.aborted) this.changelogStore?.markSeen(unseenIds);
+      return result;
+    } finally {
+      this.currentTurnStartedAt = 0;
+    }
   }
 
   /** Expose the last window of black-box flight events (for review or inspection). */
@@ -545,6 +551,21 @@ export class RuntimeLoop {
 
   /** Start a coroutine skill. The fast loop then advances it one yield per tick. */
   startSkill(name: string, params: Record<string, unknown> = {}): Record<string, unknown> {
+    const active = this.guardPreemptedThisTurn();
+    if (active !== null && name !== "bandage" && name !== "release_body") {
+      this.flight.record(
+        "syscall",
+        `reject skill ${name} ${JSON.stringify(params)} -> stale_turn_vs_active_guard(${active.name})`,
+      );
+      return {
+        ok: false,
+        error: "stale_turn_vs_active_guard",
+        activeGuard: active.trigger ?? "guard",
+        activeAction: active.name,
+        activeParams: active.params,
+        note: "4Hz 安全护栏在你本回合思考期间已启动紧急撤离，已拒绝用旧帧指令覆盖；请立即结束本回合等待撤离完成。",
+      };
+    }
     if (this.skill !== null) {
       this.skill.driver.dispose();
       this.skill = null;
@@ -557,7 +578,13 @@ export class RuntimeLoop {
     this.pendingInput = null;
     this.flight.record("skill", `start ${name} ${JSON.stringify(params)}`);
     this.emit({ type: "activeSkill", skill: this.activeSkill() });
-    return { ok: true, status: "started", skill: name, meta };
+    return {
+      ok: true,
+      status: "started",
+      skill: name,
+      meta,
+      hint: "Action is running asynchronously under 4Hz guard. End this turn now without calling inspect_raw; you will be woken with fresh [现场] when done or interrupted.",
+    };
   }
 
   /**
@@ -567,8 +594,34 @@ export class RuntimeLoop {
   async startSyscall(
     name: string,
     params: Record<string, unknown>,
-  ): Promise<SyscallStatus | { status: "started"; syscall: { name: string; params: Record<string, unknown> } }> {
+  ): Promise<
+    | SyscallStatus
+    | { status: "started"; syscall: { name: string; params: Record<string, unknown> }; hint: string }
+    | {
+        ok: false;
+        error: string;
+        activeGuard: string;
+        activeAction: string;
+        activeParams: Record<string, unknown>;
+        note: string;
+      }
+  > {
     if (this.isLongRunning(name)) {
+      const active = this.guardPreemptedThisTurn();
+      if (active !== null && name !== "bandage" && name !== "release_body") {
+        this.flight.record(
+          "syscall",
+          `reject call ${name} ${JSON.stringify(params)} -> stale_turn_vs_active_guard(${active.name})`,
+        );
+        return {
+          ok: false,
+          error: "stale_turn_vs_active_guard",
+          activeGuard: active.trigger ?? "guard",
+          activeAction: active.name,
+          activeParams: active.params,
+          note: "4Hz 安全护栏在你本回合思考期间已启动紧急撤离，已拒绝用旧帧指令覆盖；请立即结束本回合等待撤离完成。",
+        };
+      }
       if (this.skill !== null) {
         this.skill.driver.dispose();
         this.skill = null;
@@ -578,7 +631,11 @@ export class RuntimeLoop {
       this.abortInFlight("a new call took the body");
       this.lastAction = `${name} ${JSON.stringify(params)}`;
       this.beginSyscall("call", name, params);
-      return { status: "started", syscall: { name, params } };
+      return {
+        status: "started",
+        syscall: { name, params },
+        hint: "Action is running asynchronously under 4Hz guard. End this turn now without calling inspect_raw; you will be woken with fresh [现场] when done or interrupted.",
+      };
     }
     const result = await this.runSlot(`syscall:${name}`, () =>
       this.options.adapter.invoke(name, params, this.abort.signal), false, this.options.adapterTimeoutMs ?? 8000);
@@ -588,6 +645,19 @@ export class RuntimeLoop {
       `call ${name} ${JSON.stringify(params)} -> ${finalResult.ok ? "ok" : `FAIL(${finalResult.error ?? "unknown"})`}`,
     );
     return finalResult;
+  }
+
+  private guardPreemptedThisTurn(): InFlightSyscall | null {
+    if (
+      this.inFlight !== null &&
+      !this.inFlight.finished &&
+      this.inFlight.kind === "reflex" &&
+      this.currentTurnStartedAt > 0 &&
+      this.inFlight.startedAt > this.currentTurnStartedAt
+    ) {
+      return this.inFlight;
+    }
+    return null;
   }
 
   private isLongRunning(name: string): boolean {

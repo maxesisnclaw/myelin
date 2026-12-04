@@ -66,6 +66,7 @@ export interface WorldPort {
   safeLogout(reason: string): Promise<{ ok: boolean; finalState?: string }>;
   newSingleplayer(request: { saveName: string; preset?: string }): Promise<{ ok: boolean; note?: string }>;
   clickToStart(): Promise<{ ok: boolean; stillLoading?: boolean; note?: string }>;
+  skipTos?(): Promise<{ ok: boolean; note?: string }>;
 }
 
 /** One frame of the last minute, kept for the cross-generation review. */
@@ -403,6 +404,13 @@ export class GenerationCycle {
     let logout = early !== null ? await early : await this.safeLogout(`generation ${this.ledger.generation} is dead`);
     if (early !== null && !logout.ok) logout = await this.safeLogout(`generation ${this.ledger.generation} is dead (retry)`);
     this.log("generation_respawn_logout", { ok: logout.ok, finalState: logout.finalState });
+
+    const preHealth = await this.options.world.health().catch(() => null);
+    if (preHealth?.gameState === "TermsOfServiceState" && this.options.world.skipTos) {
+      const skipped = await this.options.world.skipTos();
+      this.log("generation_respawn_skip_tos", { ok: skipped.ok, note: skipped.note ?? "" });
+      await this.waitFor(predicate(this.options.world, (health) => health.gameState === "MainScreenState"), 20_000);
+    }
 
     const created = await this.options.world.newSingleplayer({ saveName, preset: this.options.preset });
     this.log("generation_respawn_created", { saveName, ok: created.ok, note: created.note ?? "" });

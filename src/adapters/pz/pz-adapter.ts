@@ -662,6 +662,15 @@ export class PzAdapter implements EnvironmentAdapter {
     return { ok: true, note: typeof reply.body.note === "string" ? reply.body.note : undefined };
   }
 
+  /** Skip past the Terms of Service screen when the game boots into `TermsOfServiceState`. */
+  async skipTos(): Promise<{ ok: boolean; note?: string }> {
+    const reply = await this.request("POST", "/debug/skip_tos", {}, new AbortController().signal);
+    if (reply.status < 200 || reply.status >= 300 || reply.body.ok === false) {
+      return { ok: false, note: typeof reply.body.error === "string" ? reply.body.error : `HTTP ${reply.status}` };
+    }
+    return { ok: true, note: typeof reply.body.note === "string" ? reply.body.note : undefined };
+  }
+
   private plan(syscall: string, params: Record<string, unknown>): { path: string; body: Record<string, unknown> } {
     switch (syscall) {
       case "nav_goto":

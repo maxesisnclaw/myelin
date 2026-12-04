@@ -45,6 +45,7 @@ class FakeWorld implements WorldPort {
   created: string[] = [];
   clicks = 0;
   stillLoading = 0;
+  skipTos?: () => Promise<{ ok: boolean; note?: string }>;
 
   async health(): Promise<WorldHealth> {
     return { ok: true, inGame: this.inGame, gameState: this.inGame ? "IngameState" : "MainMenu", playerDead: false, zombieKills: 0 };
@@ -264,6 +265,55 @@ describe("generation cycle", () => {
     clock = 30_000;
     await cycle.tick();
     expect(clickCalls).toBe(3);
+    expect(cycle.generation).toBe(2);
+  });
+
+  test("respawn calls skipTos when health reports TermsOfServiceState and waits for MainScreenState", async () => {
+    const dir = dataDir();
+    let clock = 0;
+    const world = new FakeWorld();
+    let tosSkipped = 0;
+    let gameState = "IngameState";
+    world.safeLogout = async () => {
+      world.logouts += 1;
+      world.inGame = false;
+      gameState = "TermsOfServiceState";
+      return { ok: true, finalState: "TermsOfServiceState" };
+    };
+    world.health = async () => ({
+      ok: true,
+      inGame: world.inGame,
+      gameState,
+      playerDead: false,
+      zombieKills: 0,
+    });
+    world.skipTos = async () => {
+      tosSkipped += 1;
+      gameState = "MainScreenState";
+      return { ok: true, note: "skipped" };
+    };
+    world.clickToStart = async () => {
+      world.clicks += 1;
+      world.inGame = true;
+      gameState = "IngameState";
+      return { ok: true };
+    };
+    const logs: string[] = [];
+    const cycle = new GenerationCycle({
+      dataDir: dir,
+      world,
+      review: async () => undefined,
+      now: () => clock,
+      log: (event) => logs.push(event),
+      clickAttempts: 5,
+      clickRetryMs: 0,
+    });
+    cycle.observe(observation({ at: clock }));
+    clock = 30_000;
+    await cycle.tick();
+    expect(tosSkipped).toBe(1);
+    expect(logs).toContain("generation_respawn_skip_tos");
+    expect(world.created).toEqual(["myelin-pz-gen-2"]);
     expect(cycle.generation).toBe(2);
   });
 });

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EnvironmentAdapter, RawSnapshot, SyscallResult } from "../src/core/adapter";
 import { Brain, type BrainEvent, type ChatMessage } from "../src/core/brain";
+import { BRAIN_TOOLS } from "../src/core/brain-tools";
 import { MindRepo } from "../src/core/mind-repo";
 import { RuntimeLoop, type RuntimeEvent } from "../src/core/runtime-loop";
 import { PzAdapter, type FetchLike } from "../src/adapters/pz/pz-adapter";
@@ -356,6 +357,129 @@ describe("RuntimeLoop anti-preemption & guard transparency", () => {
       const trace = loop.flightTrace(30_000);
       expect(trace).toContain("[guard 紧急止血]");
       expect(trace).not.toContain("[guard 贴脸撤离]");
+
+      loop.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("stale_turn_vs_active_guard rejects stale L2 nav_head/travel when 4Hz reflex preempted mid-turn, and allows takeover in a new turn", async () => {
+    const dir = tempDir("myelin-stale-guard-");
+    try {
+      const mind = createSeedMind(
+        dir,
+        `export function step(view) {
+  if (view.signals.threat >= 1) {
+    return { interrupt: true, reason: "point_blank_escape", action: { name: "combat_stance", params: { stance: "peel_retreat", params: { dir: "N" } } } };
+  }
+  return { interrupt: false };
+}`,
+      );
+      writeFileSync(
+        join(dir, "skills", "travel.js"),
+        `export const SKILL_META = { description: "travel" };\nexport function* run() { yield { syscall: "nav_head", params: { dir: "S", dist: 10 } }; }\n`,
+        "utf8",
+      );
+      execFileSync("git", ["add", "--all"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "add travel skill"], { cwd: dir, stdio: "ignore" });
+      mind.open();
+
+      const adapter = new ControlledAdapter();
+      (adapter.syscalls as Array<{ name: string; description: string; paramsSchema: Record<string, unknown>; longRunning?: boolean }>).push({
+        name: "nav_head",
+        description: "head",
+        paramsSchema: { type: "object" },
+        longRunning: true,
+      });
+
+      let now = 1_000_000;
+      let abortedCount = 0;
+      const origInvoke = adapter.invoke.bind(adapter);
+      adapter.invoke = async (name, params, signal) => {
+        signal.addEventListener("abort", () => {
+          abortedCount += 1;
+        }, { once: true });
+        return origInvoke(name, params, signal);
+      };
+
+      const loop = new RuntimeLoop({
+        adapter,
+        mind,
+        repoDisplay: "local/test",
+        brainIntervalMs: 0,
+        clock: () => now,
+      });
+
+      let turnPhase = 1;
+      let turn1CallRes: unknown = null;
+      let turn1SkillRes: unknown = null;
+      let turn2CallRes: unknown = null;
+
+      const brain = {
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 },
+        contextMetrics: null,
+        note: { read: () => ({ revision: 0, content: "" }) },
+        subscribe: () => () => undefined,
+        takeQuestion: () => "",
+        resetHistory: () => undefined,
+        abortCurrent: () => undefined,
+        runOnce: async () => {
+          if (turnPhase === 1) {
+            // While L2 turn 1 is thinking, advance clock and trigger 4Hz reflex guard
+            now += 100;
+            adapter.state = { x: 100, y: 200, bodyHealth: 100, threat: 2, playerDead: false };
+            await loop.tick();
+            // Now L2 emits stale nav_head / travel from before the reflex started
+            turn1CallRes = await loop.startSyscall("nav_head", { dir: "S", dist: 10 });
+            turn1SkillRes = loop.startSkill("travel", {});
+          } else {
+            // New turn starts AFTER reflex started: allowed to take over
+            turn2CallRes = await loop.startSyscall("nav_head", { dir: "E", dist: 5 });
+          }
+          return { text: "ok", toolCalls: 0, aborted: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 } };
+        },
+        directive: async () => ({ text: "ok", toolCalls: 0, aborted: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 } }),
+      } as unknown as Brain;
+
+      loop.attachBrain(brain);
+      await loop.runTurn("turn 1");
+
+      expect(turn1CallRes).toMatchObject({
+        ok: false,
+        error: "stale_turn_vs_active_guard",
+        activeGuard: "point_blank_escape",
+        activeAction: "combat_stance",
+      });
+      expect(turn1SkillRes).toMatchObject({
+        ok: false,
+        error: "stale_turn_vs_active_guard",
+        activeGuard: "point_blank_escape",
+        activeAction: "combat_stance",
+      });
+      // Active reflex must NOT have been aborted
+      expect(abortedCount).toBe(0);
+
+      // Start turn 2 at a later timestamp: takeover is permitted
+      turnPhase = 2;
+      now += 500;
+      await loop.runTurn("turn 2");
+
+      expect(turn2CallRes).toMatchObject({
+        status: "started",
+        syscall: { name: "nav_head", params: { dir: "E", dist: 5 } },
+      });
+      expect((turn2CallRes as { hint?: string }).hint).toContain("End this turn now without calling inspect_raw");
+      expect(abortedCount).toBe(1);
+
+      // Verify startSkill also returns hint when permitted, and inspect_raw forbids inlined fields
+      const skillRes = loop.startSkill("travel", {});
+      expect(skillRes).toMatchObject({ ok: true, status: "started", skill: "travel" });
+      expect((skillRes as { hint?: string }).hint).toContain("End this turn now without calling inspect_raw");
+      const inspectTool = BRAIN_TOOLS.find((t) => t.name === "inspect_raw");
+      expect(inspectTool?.description).toContain("containers.containers[0]");
+      expect(inspectTool?.description).toContain("inventory.items");
+      expect(inspectTool?.description).toContain("state.nearestZombies");
 
       loop.stop();
     } finally {

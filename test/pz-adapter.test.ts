@@ -249,3 +249,17 @@ test("interact_menu routes to POST /interact/options and returns options tree", 
   expect(calls[0]?.body).toEqual({ target: { kind: "item", itemId: 42 }, maxDepth: 2 });
   expect((res.data as { digest?: string })?.digest).toBe("abc123");
 });
+
+test("skipTos posts to POST /debug/skip_tos and returns ok/note", async () => {
+  const calls: RecordedCall[] = [];
+  const adapter = new PzAdapter({
+    fetchImpl: bridge({ "/debug/skip_tos": { ok: true, note: "tos_accepted" } }, calls),
+  });
+
+  const res = await adapter.skipTos();
+
+  expect(res).toEqual({ ok: true, note: "tos_accepted" });
+  expect(calls[0]?.method).toBe("POST");
+  expect(calls[0]?.url.endsWith("/debug/skip_tos")).toBe(true);
+  expect(calls[0]?.body).toEqual({});
+});
