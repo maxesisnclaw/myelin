@@ -654,12 +654,17 @@ export class PzAdapter implements EnvironmentAdapter {
 
   /** Click past the loading screen; `still_loading` is a retry, everybody else is a real refusal. */
   async clickToStart(): Promise<{ ok: boolean; stillLoading?: boolean; note?: string }> {
-    const reply = await this.request("POST", "/debug/click_to_start", {}, new AbortController().signal);
-    if (reply.status < 200 || reply.status >= 300 || reply.body.ok === false) {
-      const note = typeof reply.body.error === "string" ? reply.body.error : `HTTP ${reply.status}`;
-      return { ok: false, stillLoading: /still[-_ ]loading/i.test(note), note };
+    try {
+      const reply = await this.request("POST", "/debug/click_to_start", {}, new AbortController().signal, 15_000);
+      if (reply.status < 200 || reply.status >= 300 || reply.body.ok === false) {
+        const note = typeof reply.body.error === "string" ? reply.body.error : `HTTP ${reply.status}`;
+        return { ok: false, stillLoading: /still[-_ ]loading/i.test(note), note };
+      }
+      return { ok: true, note: typeof reply.body.note === "string" ? reply.body.note : undefined };
+    } catch (error) {
+      const note = error instanceof Error ? error.message : String(error);
+      return { ok: false, stillLoading: true, note };
     }
-    return { ok: true, note: typeof reply.body.note === "string" ? reply.body.note : undefined };
   }
 
   /** Skip past the Terms of Service screen when the game boots into `TermsOfServiceState`. */
@@ -778,9 +783,10 @@ export class PzAdapter implements EnvironmentAdapter {
     path: string,
     body: Record<string, unknown> | undefined,
     signal: AbortSignal,
+    timeoutMs = this.timeoutMs,
   ): Promise<BridgeResponse> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new PzBridgeError(`${method} ${path} timed out after ${this.timeoutMs} ms`)), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(new PzBridgeError(`${method} ${path} timed out after ${timeoutMs} ms`)), timeoutMs);
     const forwardAbort = (): void => controller.abort(signal.reason);
     if (signal.aborted) forwardAbort();
     else signal.addEventListener("abort", forwardAbort, { once: true });
@@ -805,7 +811,7 @@ export class PzAdapter implements EnvironmentAdapter {
     } catch (error) {
       if (error instanceof PzBridgeError) throw error;
       if (controller.signal.aborted) {
-        throw new PzBridgeError(`${method} ${path} aborted or timed out after ${this.timeoutMs} ms`);
+        throw new PzBridgeError(`${method} ${path} aborted or timed out after ${timeoutMs} ms`);
       }
       throw new PzBridgeError(`${method} ${path} failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {

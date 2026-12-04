@@ -263,3 +263,17 @@ test("skipTos posts to POST /debug/skip_tos and returns ok/note", async () => {
   expect(calls[0]?.url.endsWith("/debug/skip_tos")).toBe(true);
   expect(calls[0]?.body).toEqual({});
 });
+
+test("clickToStart returns stillLoading: true without throwing on timeout or network error", async () => {
+  const timeoutAdapter = new PzAdapter({
+    timeoutMs: 20,
+    fetchImpl: async () => {
+      throw new Error("socket hang up");
+    },
+  });
+
+  const res = await timeoutAdapter.clickToStart();
+  expect(res.ok).toBe(false);
+  expect(res.stillLoading).toBe(true);
+  expect(res.note).toContain("socket hang up");
+});

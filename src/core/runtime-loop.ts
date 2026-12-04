@@ -563,7 +563,7 @@ export class RuntimeLoop {
         activeGuard: active.trigger ?? "guard",
         activeAction: active.name,
         activeParams: active.params,
-        note: "4Hz 安全护栏在你本回合思考期间已启动紧急撤离，已拒绝用旧帧指令覆盖；请立即结束本回合等待撤离完成。",
+        note: "4Hz 安全护栏在你本回合思考期间已启动紧急撤离，已拒绝用旧帧指令覆盖；End this turn with plain text only; do NOT call set_focus or inspect_raw.",
       };
     }
     if (this.skill !== null) {
@@ -583,7 +583,7 @@ export class RuntimeLoop {
       status: "started",
       skill: name,
       meta,
-      hint: "Action is running asynchronously under 4Hz guard. End this turn now without calling inspect_raw; you will be woken with fresh [现场] when done or interrupted.",
+      hint: "Action is running asynchronously under 4Hz guard. End this turn with plain text only; do NOT call set_focus or inspect_raw. You will be woken with fresh [现场] when done or interrupted.",
     };
   }
 
@@ -619,7 +619,7 @@ export class RuntimeLoop {
           activeGuard: active.trigger ?? "guard",
           activeAction: active.name,
           activeParams: active.params,
-          note: "4Hz 安全护栏在你本回合思考期间已启动紧急撤离，已拒绝用旧帧指令覆盖；请立即结束本回合等待撤离完成。",
+          note: "4Hz 安全护栏在你本回合思考期间已启动紧急撤离，已拒绝用旧帧指令覆盖；End this turn with plain text only; do NOT call set_focus or inspect_raw.",
         };
       }
       if (this.skill !== null) {
@@ -634,7 +634,7 @@ export class RuntimeLoop {
       return {
         status: "started",
         syscall: { name, params },
-        hint: "Action is running asynchronously under 4Hz guard. End this turn now without calling inspect_raw; you will be woken with fresh [现场] when done or interrupted.",
+        hint: "Action is running asynchronously under 4Hz guard. End this turn with plain text only; do NOT call set_focus or inspect_raw. You will be woken with fresh [现场] when done or interrupted.",
       };
     }
     const result = await this.runSlot(`syscall:${name}`, () =>
@@ -1005,7 +1005,7 @@ export class RuntimeLoop {
     const note = this.brain?.note.read() ?? { revision: 0, content: "" };
     const closingLine = this.mind.codeEvolutionAllowed
       ? "结合黑盒轨迹和遥测定位真正的根因，用 propose_module 提交改进，或用 delete_module 退役多余/过时的技能和无用库；如果现有逻辑已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。"
-      : "当前处于路线 A 模式（L1 肌肉代码已锁定，无需也不可修改 JS 模块）。请结合黑盒轨迹、遥测和本世活笔记总结真正的生存教训与战术失误，用 propose_module 更新跨世代攻略 knowledge/*.md（或用 delete_module 清理过时攻略文档）；如果现有攻略已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。";
+      : "当前处于路线 A 模式（L1 肌肉代码已锁定，无需也不可修改 JS 模块）。请结合黑盒轨迹、遥测和本世活笔记总结真正的生存教训与战术失误，用 propose_module 优先精简更新核心攻略 knowledge/*.md（如 `knowledge/00_start_here_survival_rules.md` 和专题文档），并用 `delete_module` 清理已被吸收的旧 `gen*_fieldnotes.md` 或过时文档，不要每代无限堆砌新流水账文件；如果现有攻略已经足够，就说明为什么不动。新角色马上开始，这一回合是最后的交接。";
     const activity = packet.activity ?? this.activity?.summary();
     const activityLines = activity
       ? [

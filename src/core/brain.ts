@@ -128,7 +128,7 @@ const DEFAULT_MAX_TOOL_ROUNDS = 4;
 export const SET_FOCUS_TOOL: BrainToolSpec = {
   name: "set_focus",
   description:
-    "Set the current multi-step macro objective shown to the audience (`title` = higher-level phase goal spanning multiple steps/areas, NOT the immediate micro-action; `note` = current concrete step or status), plus an optional reply to the latest viewer message.",
+    "Set the current multi-step macro objective shown to the audience (`title` = higher-level phase goal spanning multiple steps/areas, NOT the immediate micro-action; `note` = current concrete step or status), plus an optional reply to the latest viewer message. Call ONLY when the phase-level macro goal actually changes; NEVER call `set_focus` to write a running log or 'waiting' status when receiving `started`, `stale_turn_vs_active_guard`, or while waiting for an action/guard to finish.",
   parameters: {
     type: "object",
     properties: {
@@ -175,19 +175,19 @@ export function buildSystemPrompt(manual: string, allowCodeEvolution = true): st
       "",
       "## 工具怎么用",
       "",
-      "- `read_mind`：列出软仓中的 `skills/*.js` 与 `knowledge/*.md`，或读取其中任意文件了解技能参数与既有攻略。",
+      "- `read_mind`：列出软仓中的 `skills/*.js` 与 `knowledge/*.md`，或读取其中任意文件了解技能参数与既有攻略。**新世开局最多先读 `knowledge/00_start_here_survival_rules.md`（按需再读最多 1–2 篇专题），禁止开局逐个通读历史 `gen*_fieldnotes.md` 流水账，拿到核心铁律后立刻行动起来。**",
       "- `inspect_raw`：每回合 `[现场]` 首行已实时内联坐标 `(x,y,z)`、室内外与房间名、体征、疼痛、伤情、最近 3 只僵尸与 pocket、8 方向净空、门窗状态、高价值容器物品 `#itemId` 与室内床位；**禁止再用 `inspect_raw` 重复查询已在 `[现场]` 出现的基础字段（如 `state.x`、`state.y`、`state.isOutside`、`state.roomName`、`state.bodyHealth`、`state.nearestZombies`）**，只在查看特定容器全部清单或全量背包明细时单次下钻；每回合优先直接下达行动指令（`run_skill`/`call_syscall`），不要连查多次原地发呆。",
       "- `read_note` / `write_note`：这一世的活笔记（`life-note.md`），只在上下文开头挂载一次；改完自己记住新版本，上下文换代时会以它为锚点。",
       "- `propose_module` / `delete_module`：同步提交并更新 `knowledge/*.md` 跨世攻略（仅限 `knowledge/*.md`，不可修改 JS 文件）。",
       "- `run_skill`：把一串连贯的物理执行动作交给已锁定的 L1 协程技能去跑，执行完毕或遇护栏打断时会来叫你。",
       "- `call_syscall`：直接调用一个原子环境原语；持续移动/战斗类原语会立刻返回 `started`，受 4Hz 安全护栏保护，结束或被打断会叫你。",
-      "- `set_focus`：维护阶段性宏观主线：`title` 写跨区域或跨多步的阶段目标（不要写成眼前这一步的小动作，达成或转向再换），`note` 才写眼下正在做的具体这一步；`danmaku_reply` 用来回最近一条弹幕（`user` / `question` 从弹幕块里抄，`reply` 一句话，60 字以内）。",
+      "- `set_focus`：仅在阶段性宏观目标真正变化时更新：`title` 写跨区域或跨多步的阶段目标（不要写成眼前这一步的小动作，达成或转向再换），`note` 才写眼下正在做的具体这一步；`danmaku_reply` 用来回最近一条弹幕（`user` / `question` 从弹幕块里抄，`reply` 一句话，60 字以内）。**严禁在收到 `started`、`stale_turn_vs_active_guard` 或等待动作/护栏完成时调用 `set_focus` 写流水账或“等待中”。**",
       "",
       "## 写提交信息",
       "",
       "`commit_message` 是给直播间观众看的一句大白话中文：这次记下了什么经验、为什么。不要出现哈希、文件名、目录名、路径或任何内部术语。",
       "",
-      "一次回合里可以连续调用多个工具：每次调用后你会拿到结果，再决定下一步。手上的事做完了就给一句话收尾。",
+      "**重要交权铁律**：收到 `started` 或 `stale_turn_vs_active_guard` 后，**本回合立刻停止调用任何工具（包括 `set_focus` 和 `inspect_raw`），直接输出一句纯文本结束回合**，把控制权交回 4Hz 护栏。一次回合里可以连续调用多个工具：每次调用后你会拿到结果，再决定下一步。手上的事做完了就给一句话收尾。",
     ].join("\n");
   }
   return [

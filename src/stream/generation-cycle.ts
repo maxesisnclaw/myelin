@@ -401,24 +401,58 @@ export class GenerationCycle {
 
     const early = this.preLogout;
     this.preLogout = null;
-    let logout = early !== null ? await early : await this.safeLogout(`generation ${this.ledger.generation} is dead`);
-    if (early !== null && !logout.ok) logout = await this.safeLogout(`generation ${this.ledger.generation} is dead (retry)`);
-    this.log("generation_respawn_logout", { ok: logout.ok, finalState: logout.finalState });
 
-    const preHealth = await this.options.world.health().catch(() => null);
-    if (preHealth?.gameState === "TermsOfServiceState" && this.options.world.skipTos) {
-      const skipped = await this.options.world.skipTos();
-      this.log("generation_respawn_skip_tos", { ok: skipped.ok, note: skipped.note ?? "" });
-      await this.waitFor(predicate(this.options.world, (health) => health.gameState === "MainScreenState"), 20_000);
+    const health = await this.options.world.health().catch(() => null);
+    let needLogout = false;
+    let skipCreate = false;
+    let skipClick = false;
+
+    if (health?.inGame && !health.playerDead) {
+      skipCreate = true;
+      skipClick = true;
+    } else if (health?.gameState === "GameLoadingState") {
+      skipCreate = true;
+    } else if (health?.gameState === "TermsOfServiceState") {
+      if (this.options.world.skipTos) {
+        const skipped = await this.options.world.skipTos();
+        this.log("generation_respawn_skip_tos", { ok: skipped.ok, note: skipped.note ?? "" });
+        await this.waitFor(predicate(this.options.world, (h) => h.gameState === "MainScreenState"), 20_000);
+      }
+    } else if (health?.gameState === "MainScreenState") {
+      // already at main screen: skip safeLogout and create the next world directly
+    } else {
+      needLogout = true;
     }
 
-    const created = await this.options.world.newSingleplayer({ saveName, preset: this.options.preset });
-    this.log("generation_respawn_created", { saveName, ok: created.ok, note: created.note ?? "" });
-    if (!created.ok) throw new Error(`new_singleplayer refused: ${created.note ?? "no reason"}`);
+    if (needLogout) {
+      let logout = early !== null ? await early : await this.safeLogout(`generation ${this.ledger.generation} is dead`);
+      if (early !== null && !logout.ok) logout = await this.safeLogout(`generation ${this.ledger.generation} is dead (retry)`);
+      this.log("generation_respawn_logout", { ok: logout.ok, finalState: logout.finalState });
 
-    await this.clickWhenReady();
-    const inGame = await this.waitFor(predicate(this.options.world, (health) => health.inGame), this.options.inGameTimeoutMs ?? 240_000);
-    if (!inGame) throw new Error("the new character never reached the world");
+      const postHealth = await this.options.world.health().catch(() => null);
+      if (postHealth?.inGame && !postHealth.playerDead) {
+        skipCreate = true;
+        skipClick = true;
+      } else if (postHealth?.gameState === "GameLoadingState") {
+        skipCreate = true;
+      } else if (postHealth?.gameState === "TermsOfServiceState" && this.options.world.skipTos) {
+        const skipped = await this.options.world.skipTos();
+        this.log("generation_respawn_skip_tos", { ok: skipped.ok, note: skipped.note ?? "" });
+        await this.waitFor(predicate(this.options.world, (h) => h.gameState === "MainScreenState"), 20_000);
+      }
+    }
+
+    if (!skipCreate) {
+      const created = await this.options.world.newSingleplayer({ saveName, preset: this.options.preset });
+      this.log("generation_respawn_created", { saveName, ok: created.ok, note: created.note ?? "" });
+      if (!created.ok) throw new Error(`new_singleplayer refused: ${created.note ?? "no reason"}`);
+    }
+
+    if (!skipClick) {
+      await this.clickWhenReady();
+      const inGame = await this.waitFor(predicate(this.options.world, (h) => h.inGame), this.options.inGameTimeoutMs ?? 240_000);
+      if (!inGame) throw new Error("the new character never reached the world");
+    }
 
     this.startedAt = this.now();
     this.samples = [];
@@ -439,7 +473,15 @@ export class GenerationCycle {
     const delay = this.options.clickRetryMs ?? 2_000;
     const attempts = Math.max(1, this.options.clickAttempts ?? 60);
     for (let attempt = 1; attempt <= attempts; attempt++) {
-      const clicked = await this.options.world.clickToStart();
+      let clicked: { ok: boolean; stillLoading?: boolean; note?: string };
+      try {
+        clicked = await this.options.world.clickToStart();
+      } catch (error) {
+        const note = error instanceof Error ? error.message : String(error);
+        this.log("generation_respawn_click_retry", { attempts: attempt, note });
+        if (delay > 0) await new Promise<void>((done) => setTimeout(done, delay));
+        continue;
+      }
       if (clicked.ok) {
         this.log("generation_respawn_clicked", { attempts: attempt });
         return;

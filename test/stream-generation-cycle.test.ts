@@ -316,4 +316,70 @@ describe("generation cycle", () => {
     expect(world.created).toEqual(["myelin-pz-gen-2"]);
     expect(cycle.generation).toBe(2);
   });
+
+  test("respawn skips safeLogout and newSingleplayer when entry health reports GameLoadingState", async () => {
+    const dir = dataDir();
+    let clock = 0;
+    const world = new FakeWorld();
+    world.inGame = false;
+    let gameState = "GameLoadingState";
+    world.health = async () => ({
+      ok: true,
+      inGame: world.inGame,
+      gameState,
+      playerDead: false,
+      zombieKills: 0,
+    });
+    world.clickToStart = async () => {
+      world.clicks += 1;
+      world.inGame = true;
+      gameState = "IngameState";
+      return { ok: true };
+    };
+    const cycle = new GenerationCycle({
+      dataDir: dir,
+      world,
+      review: async () => undefined,
+      now: () => clock,
+      clickAttempts: 5,
+      clickRetryMs: 0,
+    });
+    cycle.observe(observation({ at: clock }));
+    // Clear preLogout so respawn relies on its entry health() check.
+    clock = 30_000;
+    await cycle.tick();
+    expect(world.logouts).toBe(1); // only preLogout from beginDeath; respawn itself skipped safeLogout
+    expect(world.created).toEqual([]);
+    expect(world.clicks).toBe(1);
+    expect(cycle.generation).toBe(2);
+  });
+
+  test("respawn retries clickToStart when the first two calls throw timeout errors", async () => {
+    const dir = dataDir();
+    let clock = 0;
+    const world = new FakeWorld();
+    let clickCalls = 0;
+    const origClick = world.clickToStart.bind(world);
+    world.clickToStart = async () => {
+      clickCalls += 1;
+      if (clickCalls <= 2) throw new Error("POST /debug/click_to_start timed out after 15000 ms");
+      return origClick();
+    };
+    const logs: string[] = [];
+    const cycle = new GenerationCycle({
+      dataDir: dir,
+      world,
+      review: async () => undefined,
+      now: () => clock,
+      log: (event) => logs.push(event),
+      clickAttempts: 5,
+      clickRetryMs: 0,
+    });
+    cycle.observe(observation({ at: clock }));
+    clock = 30_000;
+    await cycle.tick();
+    expect(clickCalls).toBe(3);
+    expect(logs.filter((event) => event === "generation_respawn_click_retry")).toHaveLength(2);
+    expect(cycle.generation).toBe(2);
+  });
 });

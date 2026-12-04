@@ -469,13 +469,13 @@ describe("RuntimeLoop anti-preemption & guard transparency", () => {
         status: "started",
         syscall: { name: "nav_head", params: { dir: "E", dist: 5 } },
       });
-      expect((turn2CallRes as { hint?: string }).hint).toContain("End this turn now without calling inspect_raw");
+      expect((turn2CallRes as { hint?: string }).hint).toContain("End this turn with plain text only; do NOT call set_focus or inspect_raw.");
       expect(abortedCount).toBe(1);
 
       // Verify startSkill also returns hint when permitted, and inspect_raw forbids inlined fields
       const skillRes = loop.startSkill("travel", {});
       expect(skillRes).toMatchObject({ ok: true, status: "started", skill: "travel" });
-      expect((skillRes as { hint?: string }).hint).toContain("End this turn now without calling inspect_raw");
+      expect((skillRes as { hint?: string }).hint).toContain("End this turn with plain text only; do NOT call set_focus or inspect_raw.");
       const inspectTool = BRAIN_TOOLS.find((t) => t.name === "inspect_raw");
       expect(inspectTool?.description).toContain("containers.containers[0]");
       expect(inspectTool?.description).toContain("inventory.items");
