@@ -125,7 +125,9 @@ export class ActivityTracker {
     const control = asRecord(rawData.control);
     const intent = asRecord(control?.intent);
     const inCombat = intent?.kind === "combat" || state.inCombat === true;
-    if (!isAsleep && !inCombat && stepDist < 0.2) {
+    const hasTimedActions = Array.isArray(state.currentActions) && state.currentActions.length > 0;
+    const navigating = intent?.kind === "navigate";
+    if (!isAsleep && !inCombat && !hasTimedActions && !navigating && stepDist < 0.2) {
       this.idleTicks += 1;
     }
 

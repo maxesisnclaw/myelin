@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { EnvironmentAdapter, RawSnapshot, SyscallResult } from "../src/core/adapter";
 import { Brain, type BrainEvent, type ChatMessage } from "../src/core/brain";
 import { MindRepo } from "../src/core/mind-repo";
-import { RuntimeLoop } from "../src/core/runtime-loop";
+import { RuntimeLoop, type RuntimeEvent } from "../src/core/runtime-loop";
 import { PzAdapter, type FetchLike } from "../src/adapters/pz/pz-adapter";
 import { ActivityTracker } from "../src/stream/activity-tracker";
 import { GenerationCycle, GenerationLedger, type WorldHealth, type WorldPort } from "../src/stream/generation-cycle";
@@ -57,7 +57,7 @@ class ControlledAdapter implements EnvironmentAdapter {
   }
 
   async invoke(name: string, _params: Record<string, unknown>, signal: AbortSignal): Promise<SyscallResult> {
-    if (name === "door_toggle") return { ok: true };
+    if (name === "door_toggle" || name === "bandage") return { ok: true };
     return new Promise<SyscallResult>((resolve) => {
       const onAbort = () => resolve({ ok: false, error: "aborted" });
       if (signal.aborted) {
@@ -242,6 +242,126 @@ describe("RuntimeLoop anti-preemption & guard transparency", () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("resetForNewGeneration clears stale view/lastRaw and refreshes a fresh frame before waking L2", async () => {
+    const dir = tempDir("myelin-reset-gen-");
+    try {
+      const mind = createSeedMind(dir, "export function step() { return { interrupt: false }; }");
+      const adapter = new ControlledAdapter();
+      adapter.state = { x: 111, y: 222, bodyHealth: 0, threat: 5, playerDead: true };
+
+      const situations: Array<{ trigger: string; situation: string }> = [];
+      const loop = new RuntimeLoop({
+        adapter,
+        mind,
+        repoDisplay: "local/test",
+        brainIntervalMs: 0,
+      });
+      loop.attachBrain({
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 },
+        contextMetrics: null,
+        note: { read: () => ({ revision: 0, content: "" }) },
+        subscribe: () => () => undefined,
+        takeQuestion: () => "",
+        resetHistory: () => undefined,
+        abortCurrent: () => undefined,
+        runOnce: async ({ trigger, situation }: { trigger: string; situation: string }) => {
+          situations.push({ trigger, situation });
+          return { text: "ok", toolCalls: 0, aborted: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 } };
+        },
+        directive: async () => ({ text: "ok", toolCalls: 0, aborted: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 } }),
+      } as unknown as Brain);
+
+      // Tick once on the old generation so lastRaw/view hold the corpse snapshot
+      await loop.tick();
+      expect(loop.getState().summaryText).toBe("pos=(111,222)");
+
+      // New generation spawns at new coordinates with full health
+      adapter.state = { x: 555, y: 666, bodyHealth: 100, threat: 0, playerDead: false };
+      await loop.resetForNewGeneration();
+
+      expect(situations).toHaveLength(1);
+      expect(situations[0]!.situation).toContain("pos=(555,666)");
+      expect(situations[0]!.situation).not.toContain("pos=(111,222)");
+      expect(loop.getState().summaryText).toBe("pos=(555,666)");
+      expect(loop.getState().vitals).toEqual({ health: 100 });
+
+      // If adapter.raw() fails on reset, stale view/lastRaw must NOT remain
+      adapter.raw = async () => {
+        throw new Error("bridge offline");
+      };
+      await loop.resetForNewGeneration();
+      expect(loop.latest).toBeNull();
+      expect(loop.getState().summaryText).toBe("");
+      expect(loop.getState().vitals).toEqual({});
+      expect(situations).toHaveLength(2);
+      expect(situations[1]!.situation).toContain("还没有读到现场");
+
+      loop.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("guardWhileBodyBusy emits reflex event and uses emergency bandage wording for bandage", async () => {
+    const dir = tempDir("myelin-guard-bandage-");
+    try {
+      const mind = createSeedMind(
+        dir,
+        `export function step(view) {
+  if ((view.signals && view.signals.threat) > 0) {
+    return { interrupt: true, reason: "emergency_bleed_bandage", action: { name: "bandage", params: { part: "Forearm_L" } } };
+  }
+  return { interrupt: false };
+}`,
+      );
+      const adapter = new ControlledAdapter();
+      adapter.state = { x: 50, y: 60, bodyHealth: 40, threat: 0, playerDead: false };
+      const wakes: string[] = [];
+      const reflexEvents: Array<Extract<RuntimeEvent, { type: "reflex" }>> = [];
+      const loop = new RuntimeLoop({
+        adapter,
+        mind,
+        repoDisplay: "local/test",
+        brainIntervalMs: 0,
+        onEvent: (event) => {
+          if (event.type === "reflex") reflexEvents.push(event);
+        },
+      });
+      loop.attachBrain(makeFakeBrain(wakes));
+
+      await loop.startSyscall("nav_goto", { x: 300, y: 400 });
+      await loop.tick();
+      expect(reflexEvents).toHaveLength(0);
+
+      // Trigger emergency bleed bandage while body is busy
+      adapter.state = { x: 50, y: 60, bodyHealth: 35, threat: 1, playerDead: false };
+      await loop.tick();
+      await loop.whenBrainIdle();
+
+      expect(reflexEvents).toHaveLength(1);
+      expect(reflexEvents[0]).toEqual({
+        type: "reflex",
+        slot: "guard",
+        reason: "emergency_bleed_bandage",
+        action: 'bandage {"part":"Forearm_L"}',
+        interrupted: "nav_goto",
+        origin: { x: 50, y: 60 },
+      });
+
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]).toContain("[guard 紧急止血]");
+      expect(wakes[0]).not.toContain("[guard 贴脸撤离]");
+
+      const trace = loop.flightTrace(30_000);
+      expect(trace).toContain("[guard 紧急止血]");
+      expect(trace).not.toContain("[guard 贴脸撤离]");
+
+      loop.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("PzAdapter.safeLogout transient timeout tolerance", () => {
@@ -340,6 +460,39 @@ describe("ActivityTracker & generation persistence", () => {
     tracker.reset();
     expect(tracker.summary().totalTicks).toBe(0);
     expect(tracker.summary().buildingsVisited).toBe(0);
+  });
+
+  test("ActivityTracker excludes currentActions and navigate intent from idleTicks, counting only true idle", () => {
+    const tracker = new ActivityTracker();
+
+    // Tick 1: stationary, no timed action, no navigate intent -> true idle (1)
+    tracker.recordTick({
+      state: { x: 100, y: 100, isAsleep: false, currentActions: [] },
+      control: { intent: null },
+    });
+
+    // Tick 2: stationary, but performing a timed action (looting/bandaging) -> NOT idle
+    tracker.recordTick({
+      state: { x: 100, y: 100, isAsleep: false, currentActions: [{ name: "ISApplyBandage" }] },
+      control: { intent: null },
+    });
+
+    // Tick 3: stationary (navigating startup), intent.kind === "navigate" -> NOT idle
+    tracker.recordTick({
+      state: { x: 100, y: 100, isAsleep: false, currentActions: [] },
+      control: { intent: { kind: "navigate" } },
+    });
+
+    // Tick 4: stationary, empty currentActions, non-navigate idle intent -> true idle (2)
+    tracker.recordTick({
+      state: { x: 100, y: 100, isAsleep: false, currentActions: [] },
+      control: { intent: { kind: "idle" } },
+    });
+
+    const summary = tracker.summary();
+    expect(summary.totalTicks).toBe(4);
+    expect(summary.idleTicks).toBe(2);
+    expect(summary.idleRatio).toBe(0.5);
   });
 
   test("persists activity in generations.json, remains compatible with legacy runs without activity, and injects into reviewGeneration", async () => {

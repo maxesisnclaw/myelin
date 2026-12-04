@@ -256,7 +256,17 @@ export function wire(config: MyelinConfig): Wiring {
     activity,
     onFault: (kind) => ping.noteCrash(kind),
     onHealthy: () => ping.noteRecovered(),
-    onEvent: () => undefined,
+    onEvent: (event) => {
+      if (event.type === "reflex") {
+        logger.log("reflex_guard", {
+          slot: event.slot,
+          reason: event.reason,
+          action: event.action,
+          ...(event.interrupted !== undefined ? { interrupted: event.interrupted } : {}),
+          ...(event.origin !== undefined ? { origin: event.origin } : {}),
+        });
+      }
+    },
   });
 
   const mindTasks: MindTaskRunner | null = config.allowCodeEvolution

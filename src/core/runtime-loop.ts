@@ -106,6 +106,7 @@ export type RuntimeEvent =
   | { type: "tokenCost"; cost: TokenUsage }
   | { type: "danmaku"; reply: DanmakuReply }
   | { type: "standby"; standby: GenerationView }
+  | { type: "reflex"; slot: string; reason: string; action: string; interrupted?: string; origin?: { x: number; y: number } }
   | { type: "error"; error: string };
 
 export interface RuntimeLoopOptions {
@@ -767,9 +768,13 @@ export class RuntimeLoop {
     if (this.inFlight !== null && decision.reason !== undefined && this.inFlight.trigger === decision.reason) return;
     const origin = this.playerCoords();
     const reason = decision.reason ?? "被安全护栏抢占";
+    const isEmergencyBandage = decision.reason === "emergency_bleed_bandage" || decision.action?.name === "bandage";
     const targetText = this.formatRetreatTarget(decision.action);
-    const preemptNote =
-      origin !== null
+    const preemptNote = isEmergencyBandage
+      ? origin !== null
+        ? `[guard 紧急止血] 因${reason}在 (${origin.x},${origin.y}) 触发包扎止血`
+        : `[guard 紧急止血] 因${reason}触发包扎止血`
+      : origin !== null
         ? `[guard 贴脸撤离] 因${reason}从 (${origin.x},${origin.y}) 触发撤离${targetText}，非上一次导航漂移`
         : `[guard 贴脸撤离] 因${reason}触发撤离${targetText}，非上一次导航漂移`;
     const interruptedName = this.inFlight?.name ?? "none";
@@ -780,6 +785,14 @@ export class RuntimeLoop {
     this.abortInFlight("guard preempted a sustained call");
     if (decision.action != null) {
       const preemptOrigin = origin !== null ? { x: origin.x, y: origin.y, reason } : undefined;
+      this.emit({
+        type: "reflex",
+        slot: "guard",
+        reason,
+        action: `${decision.action.name} ${JSON.stringify(decision.action.params ?? {})}`,
+        interrupted: interruptedName,
+        ...(origin !== null ? { origin } : {}),
+      });
       await this.dispatch({ name: decision.action.name, params: decision.action.params ?? {} }, decision.reason, preemptOrigin);
     }
     this.pushToast(`打断：${decision.reason ?? "有更要紧的事"}`, "warn");
@@ -800,6 +813,16 @@ export class RuntimeLoop {
       if (action !== null) {
         const reason = typeof decision.reason === "string" ? decision.reason : "";
         this.flight.record("reflex", `${slot} -> ${action.name} ${JSON.stringify(action.params)}${reason ? ` (${reason})` : ""}`);
+        if (slot === "guard") {
+          const origin = this.playerCoords();
+          this.emit({
+            type: "reflex",
+            slot,
+            reason,
+            action: `${action.name} ${JSON.stringify(action.params)}`,
+            ...(origin !== null ? { origin } : {}),
+          });
+        }
         await this.dispatch(action, slot === "guard" && typeof decision.reason === "string" ? decision.reason : undefined);
         return;
       }
@@ -847,6 +870,8 @@ export class RuntimeLoop {
 
   /** A brand-new life: empty `mem`, an empty L2 head, and a wake that says which generation this is. */
   async resetForNewGeneration(): Promise<void> {
+    this.lastRaw = null;
+    this.view = null;
     this.memory = {};
     this.danmaku = null;
     this.lastDispatch = null;
@@ -866,6 +891,18 @@ export class RuntimeLoop {
     this.queuedWake = null;
     this.brain?.resetHistory();
     this.emit({ type: "activeSkill", skill: null });
+    const raw = await this.runSlot("adapter", () => this.options.adapter.raw(), false, this.options.adapterTimeoutMs ?? 8000);
+    if (raw !== null) {
+      this.lastRaw = raw;
+      this.noteKills(raw);
+      const view = await this.runSlot(SLOT_PERCEPTION, () => this.ensureSandbox().runPerception(raw.data));
+      const frame = asView(view);
+      if (frame !== null) {
+        this.view = frame;
+        if (frame.summaryText.length > 0) this.flight.record("frame", frame.summaryText);
+        this.emit({ type: "vitals", vitals: this.vitals() });
+      }
+    }
     const generation = this.generation?.view().generation ?? 0;
     this.wakeL2(`第 ${generation} 代开始了：新角色、空记忆，先看清现场再决定第一步做什么。`);
     await this.whenBrainIdle();
