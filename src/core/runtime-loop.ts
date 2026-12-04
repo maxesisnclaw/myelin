@@ -812,18 +812,21 @@ export class RuntimeLoop {
       const action = asAction(decision);
       if (action !== null) {
         const reason = typeof decision.reason === "string" ? decision.reason : "";
-        this.flight.record("reflex", `${slot} -> ${action.name} ${JSON.stringify(action.params)}${reason ? ` (${reason})` : ""}`);
-        if (slot === "guard") {
-          const origin = this.playerCoords();
-          this.emit({
-            type: "reflex",
-            slot,
-            reason,
-            action: `${action.name} ${JSON.stringify(action.params)}`,
-            ...(origin !== null ? { origin } : {}),
-          });
-        }
+        const prevDispatch = this.lastDispatch;
         await this.dispatch(action, slot === "guard" && typeof decision.reason === "string" ? decision.reason : undefined);
+        if (this.lastDispatch !== prevDispatch) {
+          this.flight.record("reflex", `${slot} -> ${action.name} ${JSON.stringify(action.params)}${reason ? ` (${reason})` : ""}`);
+          if (slot === "guard") {
+            const origin = this.playerCoords();
+            this.emit({
+              type: "reflex",
+              slot,
+              reason,
+              action: `${action.name} ${JSON.stringify(action.params)}`,
+              ...(origin !== null ? { origin } : {}),
+            });
+          }
+        }
         return;
       }
       if (decision.interrupt === true && typeof decision.reason === "string") {
@@ -862,6 +865,14 @@ export class RuntimeLoop {
     if (this.skill !== null) return;
     if (this.inFlight !== null && this.clock() - this.inFlight.startedAt < 60_000) return;
     if (this.clock() - this.lastWakeAt < interval) return;
+    const state = asRecord(asRecord(this.lastRaw?.data)?.state);
+    const currentActions = Array.isArray(state?.currentActions) ? state.currentActions : [];
+    const isBandaging = currentActions.some((entry) => {
+      if (typeof entry === "string") return entry === "ISApplyBandage";
+      const rec = asRecord(entry);
+      return rec?.type === "ISApplyBandage" || rec?.name === "ISApplyBandage";
+    });
+    if (isBandaging) return;
     const prompt = this.mind.codeEvolutionAllowed
       ? "有一会儿没做事了：看一眼现场，决定下一步做什么；改代码也行，继续跑也行。"
       : "有一会儿没做事了：看一眼现场，决定下一步怎么行动。";

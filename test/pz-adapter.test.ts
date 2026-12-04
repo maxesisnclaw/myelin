@@ -49,20 +49,27 @@ describe("PzAdapter", () => {
   });
 
   test("nav_goto becomes a navigate intent with the bridge's own lease", async () => {
-    const calls: RecordedCall[] = [];
-    const adapter = new PzAdapter({ fetchImpl: bridge({ "/ctl/intent": { ok: true, accepted: true } }, calls) });
+    const prev = process.env.MYELIN_HUMAN_GUARD;
+    delete process.env.MYELIN_HUMAN_GUARD;
+    try {
+      const calls: RecordedCall[] = [];
+      const adapter = new PzAdapter({ fetchImpl: bridge({ "/ctl/intent": { ok: true, accepted: true } }, calls) });
 
-    const result = await adapter.invoke("nav_goto", { x: 10, y: 20, run: true, wait: false }, new AbortController().signal);
+      const result = await adapter.invoke("nav_goto", { x: 10, y: 20, run: true, wait: false }, new AbortController().signal);
 
-    expect(result.ok).toBe(true);
-    expect(calls[0]?.url.endsWith("/ctl/intent")).toBe(true);
-    expect(calls[0]?.body).toEqual({
-      kind: "navigate",
-      stance: "goto",
-      anchor: { x: 10, y: 20 },
-      params: { run: true },
-      ttlMs: 12000,
-    });
+      expect(result.ok).toBe(true);
+      expect(calls[0]?.url.endsWith("/ctl/intent")).toBe(true);
+      expect(calls[0]?.body).toEqual({
+        kind: "navigate",
+        stance: "goto",
+        anchor: { x: 10, y: 20 },
+        params: { run: true },
+        ttlMs: 12000,
+      });
+    } finally {
+      if (prev === undefined) delete process.env.MYELIN_HUMAN_GUARD;
+      else process.env.MYELIN_HUMAN_GUARD = prev;
+    }
   });
 
   test("door_toggle and release_body are thin passthroughs", async () => {
@@ -190,4 +197,55 @@ test("clear_pocket releases as calm instead of renewing forever once the pocket 
   expect((res.data as { reason?: string })?.reason).toBe("calm");
   expect(releasedReasons).toEqual(["calm"]);
   expect(polls).toBeGreaterThanOrEqual(3);
+});
+
+test("humanGuard: false injects humanGuard: false into nav and combat intent params unless explicitly overridden", async () => {
+  const calls: RecordedCall[] = [];
+  const adapter = new PzAdapter({
+    humanGuard: false,
+    fetchImpl: bridge({ "/ctl/intent": { ok: true, accepted: true } }, calls),
+  });
+
+  await adapter.invoke("nav_goto", { x: 1, y: 2, wait: false }, new AbortController().signal);
+  await adapter.invoke("nav_head", { dir: "N", dist: 5, wait: false }, new AbortController().signal);
+  await adapter.invoke("nav_approach", { x: 3, y: 4, wait: false }, new AbortController().signal);
+  await adapter.invoke("nav_room", { roomName: "kitchen", wait: false }, new AbortController().signal);
+  await adapter.invoke("nav_enter", { buildingDefId: 7, wait: false }, new AbortController().signal);
+  await adapter.invoke("combat_stance", { stance: "clear_pocket", wait: false }, new AbortController().signal);
+  await adapter.invoke("nav_goto", { x: 1, y: 2, humanGuard: true, wait: false }, new AbortController().signal);
+
+  expect(calls).toHaveLength(7);
+  for (let i = 0; i < 6; i++) {
+    expect((calls[i]?.body?.params as { humanGuard?: boolean })?.humanGuard).toBe(false);
+  }
+  expect((calls[6]?.body?.params as { humanGuard?: boolean })?.humanGuard).toBe(true);
+});
+
+test("interact_menu routes to POST /interact/options and returns options tree", async () => {
+  const calls: RecordedCall[] = [];
+  const adapter = new PzAdapter({
+    fetchImpl: bridge(
+      {
+        "/interact/options": {
+          ok: true,
+          digest: "abc123",
+          count: 1,
+          options: [{ text: "Eat", path: [0], available: true }],
+        },
+      },
+      calls,
+    ),
+  });
+
+  const res = await adapter.invoke(
+    "interact_menu",
+    { target: { kind: "item", itemId: 42 }, maxDepth: 2 },
+    new AbortController().signal,
+  );
+
+  expect(res.ok).toBe(true);
+  expect(calls[0]?.method).toBe("POST");
+  expect(calls[0]?.url.endsWith("/interact/options")).toBe(true);
+  expect(calls[0]?.body).toEqual({ target: { kind: "item", itemId: 42 }, maxDepth: 2 });
+  expect((res.data as { digest?: string })?.digest).toBe("abc123");
 });

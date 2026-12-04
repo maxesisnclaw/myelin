@@ -176,7 +176,7 @@ export function buildSystemPrompt(manual: string, allowCodeEvolution = true): st
       "## 工具怎么用",
       "",
       "- `read_mind`：列出软仓中的 `skills/*.js` 与 `knowledge/*.md`，或读取其中任意文件了解技能参数与既有攻略。",
-      "- `inspect_raw`：摘要永远可能漏东西。要做单次轻查，按点路径下钻没有裁剪过的原始状态（例如 `state.injuries`、`inventory.items[0..5]`），查一眼就做决定，不要连着查十次。",
+      "- `inspect_raw`：每回合 `[现场]` 首行已实时内联坐标 `(x,y,z)`、室内外与房间名、体征、疼痛、伤情、最近 3 只僵尸与 pocket、8 方向净空、门窗状态、高价值容器物品 `#itemId` 与室内床位；**禁止再用 `inspect_raw` 重复查询已在 `[现场]` 出现的基础字段（如 `state.x`、`state.y`、`state.isOutside`、`state.roomName`、`state.bodyHealth`、`state.nearestZombies`）**，只在查看特定容器全部清单或全量背包明细时单次下钻；每回合优先直接下达行动指令（`run_skill`/`call_syscall`），不要连查多次原地发呆。",
       "- `read_note` / `write_note`：这一世的活笔记（`life-note.md`），只在上下文开头挂载一次；改完自己记住新版本，上下文换代时会以它为锚点。",
       "- `propose_module` / `delete_module`：同步提交并更新 `knowledge/*.md` 跨世攻略（仅限 `knowledge/*.md`，不可修改 JS 文件）。",
       "- `run_skill`：把一串连贯的物理执行动作交给已锁定的 L1 协程技能去跑，执行完毕或遇护栏打断时会来叫你。",

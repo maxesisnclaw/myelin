@@ -652,4 +652,96 @@ describe("Brain l2_tool summaries", () => {
     expect(toolEvents[0]!.resultSummary!.length).toBeLessThanOrEqual(200);
     expect(toolEvents[0]!.resultSummary!.length).toBeGreaterThan(0);
   });
+
+  test("runReflexChain does not emit duplicate reflex events when dispatch is skipped by actionInertiaMs", async () => {
+    const dir = tempDir("myelin-reflex-inertia-");
+    try {
+      const mind = createSeedMind(
+        dir,
+        `export function step() {
+  return { interrupt: false, reason: "danger", action: { name: "door_toggle", params: { objectKey: "d1" } } };
+}`,
+      );
+      const adapter = new ControlledAdapter();
+      let now = 10_000;
+      const reflexEvents: Array<Extract<RuntimeEvent, { type: "reflex" }>> = [];
+      const loop = new RuntimeLoop({
+        adapter,
+        mind,
+        repoDisplay: "local/test",
+        brainIntervalMs: 0,
+        actionInertiaMs: 2_000,
+        clock: () => now,
+        onEvent: (event) => {
+          if (event.type === "reflex") reflexEvents.push(event);
+        },
+      });
+
+      await loop.tick();
+      expect(reflexEvents).toHaveLength(1);
+
+      // Within actionInertiaMs (500ms < 2000ms): dispatch is skipped, so no second reflex event
+      now += 500;
+      await loop.tick();
+      expect(reflexEvents).toHaveLength(1);
+
+      // Past actionInertiaMs (2500ms >= 2000ms): dispatched again, emits second reflex event
+      now += 2_000;
+      await loop.tick();
+      expect(reflexEvents).toHaveLength(2);
+
+      loop.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("maybeWakeL2 skips normal heartbeat wake when currentActions contains ISApplyBandage", async () => {
+    const dir = tempDir("myelin-bandage-wake-");
+    try {
+      const mind = createSeedMind(dir, "export function step() { return { interrupt: false }; }");
+      const adapter = new ControlledAdapter();
+      adapter.state = {
+        x: 100,
+        y: 200,
+        bodyHealth: 80,
+        threat: 0,
+        playerDead: false,
+        currentActions: [{ position: 1, type: "ISApplyBandage", started: true, progress: 0.4 }],
+      };
+      let now = 100_000;
+      const wakes: string[] = [];
+      const loop = new RuntimeLoop({
+        adapter,
+        mind,
+        repoDisplay: "local/test",
+        brainIntervalMs: 20_000,
+        clock: () => now,
+      });
+      loop.attachBrain(makeFakeBrain(wakes));
+
+      await loop.tick();
+      now += 25_000;
+      await loop.tick();
+      await loop.whenBrainIdle();
+      expect(wakes).toHaveLength(0);
+
+      // Once bandaging finishes, heartbeat wake resumes
+      adapter.state = {
+        x: 100,
+        y: 200,
+        bodyHealth: 80,
+        threat: 0,
+        playerDead: false,
+        currentActions: [],
+      };
+      await loop.tick();
+      await loop.whenBrainIdle();
+      expect(wakes).toHaveLength(1);
+
+      loop.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

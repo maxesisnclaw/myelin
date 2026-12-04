@@ -31,7 +31,7 @@ export const PZ_WORLD_MANUAL = `《PZ 原语手册》
   剩下的名额才按距离补齐，所以远一点的消防局、枪店这类地方不会被同类近点挤掉。
 - tick：这一帧的时间戳。
 
-二、原子 syscall（16 个）
+二、原子 syscall（17 个）
 每个都是「下一道意图」，返回 { ok, data | error }；bridge 会拒绝它做不到的事，原因写在 error 里。
 
 - nav_goto{ x, y, z? }：走到一个格子。可选 params：run、allowWindow、allowHop、clearance、
@@ -49,7 +49,8 @@ export const PZ_WORLD_MANUAL = `《PZ 原语手册》
 - wear_item{ itemId }：穿上身上、鞋或可穿戴的容器。
 - equip_weapon{ itemId }：把近战武器或枪拿在手上。
 - bandage{ emergency? }：用随身的干净绷带把还没处理的伤口包上。
-- interact_invoke{ target, path, expectFn?, digest? }：调用游戏自己的右键菜单里的一项。
+- interact_menu{ target, maxDepth?, includeUnavailable? }：查询物品（{ kind: "item", itemId }）或地面格（{ kind: "world", x, y, z? }）的原生右键菜单选项，返回带整数 path 与 digest 的树结构。
+- interact_invoke{ target, path, expectFn?, digest? }：调用游戏自己的右键菜单里的一项。path 必须是整数下标数组（例如 [0] 或 [1, 2]，先调 interact_menu 获取对应的整数 path 与 digest，绝不可传字符串如 ["Eat"]）；日常吃喝、包扎、撕衣备布优先使用 run_skill("care_self")！
 - sleep{ objectKey }：走到床上睡觉。
 - ui_action{ action, windowId?, buttonIndex?, internal?, buttonText?, speed? }：通用游戏 UI 操作。
   action="click_button" 点击可见窗口里的按钮（按 buttonIndex / internal / buttonText 定位）；

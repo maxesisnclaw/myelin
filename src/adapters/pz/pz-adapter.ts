@@ -29,6 +29,8 @@ export interface PzAdapterOptions {
   landmarkLimit?: number;
   /** Ignore landmarks farther than this many tiles. */
   landmarkMaxDist?: number;
+  /** Whether the bridge's human_takeover guard stays enabled; defaults to `process.env.MYELIN_HUMAN_GUARD !== "false"`. */
+  humanGuard?: boolean;
 }
 
 export class PzBridgeError extends Error {
@@ -67,6 +69,7 @@ const NAV_PARAM_KEYS = [
   "bleedGuard",
   "onThreat",
   "maxDetours",
+  "humanGuard",
 ] as const;
 
 /** Release reasons that mean the order did get done; every other reason is reported as a failure. */
@@ -222,6 +225,15 @@ export const PZ_SYSCALLS: readonly SyscallSpec[] = [
     type: "object",
     properties: { emergency: { type: "boolean" } },
   }),
+  spec("interact_menu", "Query the game's own right-click context menu options (with integer path indices and digest) for an item or world tile.", {
+    type: "object",
+    properties: {
+      target: { type: "object" },
+      maxDepth: { type: "number" },
+      includeUnavailable: { type: "boolean" },
+    },
+    required: ["target"],
+  }),
   spec("interact_invoke", "Invoke one entry of the game's own context menu for a target.", {
     type: "object",
     properties: {
@@ -324,6 +336,7 @@ export class PzAdapter implements EnvironmentAdapter {
   private readonly renewMs: number;
   private readonly pollMs: number;
   private readonly clearPocketCalmMs: number;
+  private readonly humanGuard: boolean;
   private readonly options: PzAdapterOptions;
   private landmarks: Landmark[] | null = null;
   private stopped = false;
@@ -340,6 +353,7 @@ export class PzAdapter implements EnvironmentAdapter {
     this.renewMs = options.renewMs ?? 4000;
     this.pollMs = options.pollMs ?? 250;
     this.clearPocketCalmMs = options.clearPocketCalmMs ?? 1500;
+    this.humanGuard = options.humanGuard ?? process.env.MYELIN_HUMAN_GUARD !== "false";
   }
 
   async raw(): Promise<RawSnapshot> {
@@ -679,10 +693,14 @@ export class PzAdapter implements EnvironmentAdapter {
         );
       case "combat_stance": {
         const combatParams = asRecord(params.params);
-        const normalizedParams =
+        const normalizedParams: Record<string, unknown> =
           combatParams && typeof combatParams.dir === "string"
             ? { ...combatParams, dir: normalizeCompassDir(combatParams.dir) }
-            : combatParams;
+            : { ...combatParams };
+        if (normalizedParams.humanGuard === undefined) {
+          if (params.humanGuard !== undefined) normalizedParams.humanGuard = params.humanGuard;
+          else if (!this.humanGuard) normalizedParams.humanGuard = false;
+        }
         return {
           path: "/ctl/intent",
           body: {
@@ -706,6 +724,8 @@ export class PzAdapter implements EnvironmentAdapter {
         return { path: "/action/equip_weapon", body: params };
       case "bandage":
         return { path: "/action/bandage", body: params };
+      case "interact_menu":
+        return { path: "/interact/options", body: params };
       case "interact_invoke":
         return { path: "/interact/invoke", body: params };
       case "sleep":
@@ -729,6 +749,9 @@ export class PzAdapter implements EnvironmentAdapter {
   ): { path: string; body: Record<string, unknown> } {
     const orderParams = pick(params, NAV_PARAM_KEYS);
     if (params.standoff !== undefined) orderParams.standoff = params.standoff;
+    if (orderParams.humanGuard === undefined && !this.humanGuard) {
+      orderParams.humanGuard = false;
+    }
     return {
       path: "/ctl/intent",
       body: {
